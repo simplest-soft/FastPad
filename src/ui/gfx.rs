@@ -38,6 +38,21 @@ impl Color {
     }
 }
 
+/// Relative luminance (WCAG 2.2), from 0 (black) to 1 (white).
+pub fn luminance(c: Color) -> f64 {
+    let lin = |v: u8| {
+        let s = v as f64 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// Contrast ratio (WCAG 2.2) between two colours, from 1 to 21.
+pub fn contrast_ratio(a: Color, b: Color) -> f64 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct RectF {
     pub l: f32,

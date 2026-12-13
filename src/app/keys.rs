@@ -79,7 +79,8 @@ impl App {
 
     /// Rows that fit in the list.
     pub fn keys_rows_visible(&self) -> usize {
-        ((self.geom.content.h() - HEADER_H - COLS_H - FOOTER_H) / ROW_H).floor().max(1.0) as usize
+        let u = self.ui_scale();
+        ((self.geom.content.h() - (HEADER_H + COLS_H + FOOTER_H) * u) / (ROW_H * u)).floor().max(1.0) as usize
     }
 
     fn keys_visible(&self) -> Vec<Command> {
@@ -261,12 +262,15 @@ impl App {
         let ui = self.fonts.ui.clone();
         let bold = self.fonts.ui_bold.clone();
         let lh = self.fonts.ui_m.line_h;
+        // Sizes follow the Windows "Text size" setting.
+        let u = self.ui_scale();
+        let (header_h, cols_h, row_h, footer_h) = (HEADER_H * u, COLS_H * u, ROW_H * u, FOOTER_H * u);
         let mut hits = Vec::new();
         self.surface.fill(g, self.pal.bg);
         // Header: title, filter, count, close.
-        let hdr = RectF::new(g.l, g.t, g.r, g.t + HEADER_H);
+        let hdr = RectF::new(g.l, g.t, g.r, g.t + header_h);
         self.surface.fill(hdr, self.pal.chrome_bg);
-        let ty = hdr.t + (HEADER_H - lh) / 2.0;
+        let ty = hdr.t + (header_h - lh) / 2.0;
         let title_w = self.text_at("Keyboard Shortcuts", &bold, g.l + 16.0, ty, 300.0, self.pal.fg);
         let close = RectF::xywh(hdr.r - 40.0, hdr.t + 10.0, 28.0, 28.0);
         let close_hover = p.hover == Some(KeysHit::Close);
@@ -275,7 +279,7 @@ impl App {
         hits.push((close, KeysHit::Close));
         let fl = g.l + 16.0 + title_w + 24.0;
         let field = RectF::new(fl, hdr.t + 10.0, (fl + 360.0).min(close.l - 170.0).max(fl + 80.0), hdr.t + 38.0);
-        self.paint_field(field, &p.filter, true);
+        self.paint_field(field, &p.filter, true, super::a11y::KEYS_FILTER);
         if p.filter.text().is_empty() {
             self.text_at("Filter by name, id or shortcut", &ui, field.l + 7.0, field.t + (field.h() - lh) / 2.0, field.w() - 12.0, self.pal.muted);
         }
@@ -285,25 +289,25 @@ impl App {
         // Columns.
         let w = g.w();
         let (x_label, x_id, x_key) = (g.l + 16.0, g.l + (w * 0.30).max(200.0), g.l + (w * 0.56).max(400.0));
-        let cols = RectF::new(g.l, hdr.b, g.r, hdr.b + COLS_H);
+        let cols = RectF::new(g.l, hdr.b, g.r, hdr.b + cols_h);
         self.surface.fill(RectF::new(g.l, cols.b - 1.0, g.r, cols.b), self.pal.border);
-        let cy = cols.t + (COLS_H - lh) / 2.0;
+        let cy = cols.t + (cols_h - lh) / 2.0;
         for (x, t) in [(x_label, "Command"), (x_id, "Id"), (x_key, "Shortcut")] {
             self.text_at(t, &ui, x, cy, 200.0, self.pal.muted);
         }
         // Rows.
-        let body = RectF::new(g.l, cols.b, g.r, g.b - FOOTER_H);
-        let rows = ((body.h() / ROW_H).floor().max(1.0)) as usize;
+        let body = RectF::new(g.l, cols.b, g.r, g.b - footer_h);
+        let rows = ((body.h() / row_h).floor().max(1.0)) as usize;
         p.scroll = p.scroll.min(list.len().saturating_sub(rows));
         let mut row_hits = Vec::new();
         self.surface.push_clip(body);
         for (k, i) in (p.scroll..list.len().min(p.scroll + rows)).enumerate() {
             let cmd = list[i];
-            let r = RectF::new(g.l, body.t + k as f32 * ROW_H, g.r, body.t + (k + 1) as f32 * ROW_H);
+            let r = RectF::new(g.l, body.t + k as f32 * row_h, g.r, body.t + (k + 1) as f32 * row_h);
             if i == p.selected {
                 self.surface.fill(r, self.pal.selection_inactive);
             }
-            let y = r.t + (ROW_H - lh) / 2.0;
+            let y = r.t + (row_h - lh) / 2.0;
             self.text_at(&cmd.plain_label(), &ui, x_label, y, x_id - x_label - 12.0, self.pal.fg);
             self.text_at(cmd.id(), &ui, x_id, y, x_key - x_id - 12.0, self.pal.muted);
             // Buttons on the selected row (right to left); the shortcut gets the room left.
@@ -317,7 +321,7 @@ impl App {
                     }
                     let bw = self.text_width(label, &ui) + 18.0;
                     bx -= bw;
-                    let br = RectF::xywh(bx, r.t + 3.0, bw, ROW_H - 6.0);
+                    let br = RectF::xywh(bx, r.t + 3.0, bw, row_h - 6.0);
                     self.paint_button(br, label, false, p.hover == Some(hit));
                     hits.push((br, hit));
                     bx -= 6.0;
@@ -345,10 +349,10 @@ impl App {
             self.surface.fill(RectF::xywh(g.r - 6.0, tt, 4.0, th), self.pal.scroll_thumb);
         }
         // Footer: the last change, or the keys.
-        let foot = RectF::new(g.l, g.b - FOOTER_H, g.r, g.b);
+        let foot = RectF::new(g.l, g.b - footer_h, g.r, g.b);
         self.surface.fill(foot, self.pal.chrome_bg);
         self.surface.fill(RectF::new(g.l, foot.t, g.r, foot.t + 1.0), self.pal.border);
-        let fy = foot.t + (FOOTER_H - lh) / 2.0;
+        let fy = foot.t + (footer_h - lh) / 2.0;
         let (text, color) = match (&p.message, p.recording) {
             (Some((m, true)), _) => (m.clone(), self.pal.error),
             (_, Some(cmd)) => (format!("Press the new shortcut for {}, or Esc to cancel.", cmd.plain_label()), self.pal.accent),

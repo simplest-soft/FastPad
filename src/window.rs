@@ -39,6 +39,8 @@ thread_local! {
     pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Last rendered frame (memory DC, width, height) for re-entrant WM_PAINT.
     static FRAME: Cell<(isize, i32, i32)> = const { Cell::new((0, 0, 0)) };
+    /// What UI Automation sees; answered even while the app is busy (modal UI).
+    static UIA: RefCell<Option<crate::a11y::SharedRef>> = const { RefCell::new(None) };
     /// Files received while the app was busy (modal UI).
     static PENDING_OPEN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
@@ -226,6 +228,10 @@ pub fn create_window(data_dir: PathBuf, visible: bool) -> windows::core::Result<
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let scale = dpi as f32 / 96.0;
     let mut a = App::new(hwnd, data_dir, loaded.settings, loaded.errors, scale);
+    // Contrast theme, caret and text size from Windows.
+    a.refresh_system_settings();
+    crate::a11y::lock(&a.uia).hwnd = hwnd.0 as isize;
+    UIA.with(|u| *u.borrow_mut() = Some(a.uia.clone()));
     a.rebuild_menu();
     let dark = a.dark;
     platform::set_dark_title_bar(hwnd, dark);
@@ -465,6 +471,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     a.reset_blink();
                 } else {
                     a.stop_blink();
+                    a.drop_system_caret();
                 }
                 a.invalidate();
             });
@@ -604,6 +611,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     a.invalidate();
                 }
                 app::bench::TIMER_BENCH => a.on_bench_timer(),
+                app::TIMER_SETTINGS_RETRY => unsafe {
+                    let _ = KillTimer(Some(hwnd), app::TIMER_SETTINGS_RETRY);
+                    let _ = PostMessageW(Some(hwnd), app::WM_APP_SETTINGS_ERRORS, WPARAM(0), LPARAM(0));
+                },
                 _ => {}
             });
             Some(LRESULT(0))
@@ -651,14 +662,43 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_SETTINGCHANGE => {
             let is_color = lp.0 != 0 && unsafe { platform::from_wide(std::slice::from_raw_parts(lp.0 as *const u16, 32)) }.starts_with("ImmersiveColorSet");
-            if is_color {
-                with_app(|a| {
-                    if a.settings.theme == crate::config::Theme::System {
-                        a.apply_theme();
-                    }
-                });
-            }
+            with_app(|a| {
+                if is_color && a.settings.theme == crate::config::Theme::System {
+                    a.apply_theme();
+                }
+                // Contrast themes, caret blink and width, and text size.
+                a.refresh_system_settings();
+            });
             None
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            with_app(|a| {
+                if a.a11y.high_contrast {
+                    a.apply_theme();
+                    a.invalidate();
+                }
+                a.refresh_system_settings();
+            });
+            None
+        }
+        WM_GETOBJECT => {
+            let shared = UIA.with(|u| u.borrow().clone());
+            shared.and_then(|s| crate::a11y::uia::on_get_object(&s, hwnd, wp, lp))
+        }
+        crate::a11y::WM_APP_A11Y => {
+            // Events first, outside the app borrow (raising them can dispatch messages).
+            if let Some(s) = UIA.with(|u| u.borrow().clone()) {
+                crate::a11y::uia::flush(&s);
+            }
+            with_app(|a| a.run_a11y_actions());
+            Some(LRESULT(0))
+        }
+        crate::a11y::WM_APP_A11Y_QUERY => {
+            // Sent by UI Automation threads; the app may be busy (then they estimate).
+            if let Some(s) = UIA.with(|u| u.borrow().clone()) {
+                crate::a11y::answer_query(&s, wp.0, |q| with_app(|a| a.a11y_query(q)).flatten());
+            }
+            Some(LRESULT(1))
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wp.0 as *mut _);
@@ -712,8 +752,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         app::WM_APP_SETTINGS_ERRORS => {
-            if let Some(msg) = with_app(|a| a.take_settings_report()).flatten() {
-                platform::message_box(hwnd, &msg, "Lightpad Settings", platform::Buttons::Ok, platform::Icon::Warning);
+            match with_app(|a| a.take_settings_report()) {
+                Some(Some(msg)) => {
+                    platform::message_box(hwnd, &msg, "Lightpad Settings", platform::Buttons::Ok, platform::Icon::Warning);
+                }
+                Some(None) => {}
+                // The app is busy (a message was dispatched from inside it): try again shortly.
+                None => unsafe {
+                    SetTimer(Some(hwnd), app::TIMER_SETTINGS_RETRY, 200, None);
+                },
             }
             Some(LRESULT(0))
         }
@@ -754,6 +801,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            if let Some(s) = UIA.with(|u| u.borrow_mut().take()) {
+                crate::a11y::uia::disconnect(&s, hwnd);
+            }
             unsafe {
                 let _ = RemovePropW(hwnd, INSTANCE_PROP);
                 PostQuitMessage(0);

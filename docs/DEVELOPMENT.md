@@ -64,10 +64,15 @@ cargo clippy --workspace --all-targets --features lightpad/testkit -- -D warning
   browser or Explorer windows (URLs and folders are recorded instead).
 - `scripts\e2e.ps1` builds the release exe and drives the real process with window messages:
   single instance, editing and saving, session restore, crash recovery after killing the
-  process, idle CPU and memory, broken settings. It uses its own data folders. It needs an
+  process, idle CPU and memory, broken settings, and what screen readers see through an
+  out-of-process UI Automation client (`System.Windows.Automation`). It uses its own data
+  folders. It needs an
   interactive desktop session (windows must be created and shown), so on CI it runs on a
   Windows runner with a logged-on desktop; the in-process UI tests work in any session.
 - `LIGHTPAD_FRAME_DUMP=<folder>` makes rendering tests write the frames they compare.
+- `tests\a11y.rs`: palette contrast (4.5:1 text, 3:1 controls), the UI Automation text units,
+  and the UIA tree and patterns called in-process. UI code that adds or changes a control must
+  also add it to `App::a11y_snapshot` (`src\app\a11y.rs`).
 
 ## Coverage
 

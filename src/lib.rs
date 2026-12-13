@@ -1,6 +1,7 @@
 //! Lightpad: an ultra-fast native Windows text editor.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod a11y;
 pub mod app;
 pub mod config;
 pub mod convert;

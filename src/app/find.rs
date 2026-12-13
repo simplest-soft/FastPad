@@ -366,6 +366,20 @@ impl App {
             self.close_find();
             return true;
         }
+        if k == VK_TAB && !ctrl && !alt {
+            self.bar_tab(shift);
+            return true;
+        }
+        if let Focus::FindButton(b) = self.focus
+            && !alt
+        {
+            if matches!(k, VK_RETURN | VK_SPACE) && !ctrl {
+                self.find_button(b);
+                self.invalidate();
+                return true;
+            }
+            return false;
+        }
         if self.focus == Focus::Goto {
             if k == VK_RETURN {
                 self.goto_submit();
@@ -392,23 +406,13 @@ impl App {
             }
             return false;
         }
-        match k {
-            VK_RETURN => {
-                if self.focus == Focus::Replace {
-                    if ctrl { self.replace_all() } else { self.replace_one() }
-                } else {
-                    self.find_next(!shift);
-                }
-                return true;
+        if k == VK_RETURN {
+            if self.focus == Focus::Replace {
+                if ctrl { self.replace_all() } else { self.replace_one() }
+            } else {
+                self.find_next(!shift);
             }
-            VK_TAB => {
-                if self.find.replace {
-                    self.focus = if self.focus == Focus::Find { Focus::Replace } else { Focus::Find };
-                }
-                self.invalidate();
-                return true;
-            }
-            _ => {}
+            return true;
         }
         let hwnd = self.hwnd;
         let field = if self.focus == Focus::Replace { &mut self.find.repl } else { &mut self.find.find };
@@ -421,8 +425,55 @@ impl App {
         !matches!(r, super::textinput::InputEvent::None)
     }
 
+    /// Controls of the bar in Tab order: the fields, then the buttons.
+    pub fn bar_tab_order(&self) -> Vec<FindButton> {
+        use FindButton::*;
+        if self.find.goto.is_some() {
+            return vec![GotoField, Close];
+        }
+        if !self.find.open {
+            return Vec::new();
+        }
+        let r = self.find.replace;
+        [FindField, ReplaceField, Case, Word, Regex, AllTabs, Prev, Next, ReplaceOne, ReplaceAll, ToggleReplace, Close]
+            .into_iter()
+            .filter(|b| r || !matches!(b, ReplaceField | ReplaceOne | ReplaceAll))
+            .collect()
+    }
+
+    /// Tab and Shift+Tab: the next or previous control of the bar.
+    pub fn bar_tab(&mut self, back: bool) {
+        let order = self.bar_tab_order();
+        if order.is_empty() {
+            return;
+        }
+        let here = match self.focus {
+            Focus::Find => Some(FindButton::FindField),
+            Focus::Replace => Some(FindButton::ReplaceField),
+            Focus::Goto => Some(FindButton::GotoField),
+            Focus::FindButton(b) => Some(b),
+            _ => None,
+        };
+        let n = order.len();
+        let i = here.and_then(|h| order.iter().position(|&b| b == h)).unwrap_or(0);
+        let next = order[if back { (i + n - 1) % n } else { (i + 1) % n }];
+        self.focus_bar_control(next);
+    }
+
+    /// Gives a bar control keyboard focus (without pressing it).
+    pub fn focus_bar_control(&mut self, b: FindButton) {
+        self.focus = match b {
+            FindButton::FindField => Focus::Find,
+            FindButton::ReplaceField => Focus::Replace,
+            FindButton::GotoField => Focus::Goto,
+            b => Focus::FindButton(b),
+        };
+        self.invalidate();
+    }
+
     pub fn bar_char(&mut self, c: char) {
         let r = match self.focus {
+            Focus::FindButton(_) => return,
             Focus::Goto => match &mut self.find.goto {
                 Some(t) => t.char(c),
                 None => return,

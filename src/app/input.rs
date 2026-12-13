@@ -244,8 +244,10 @@ impl App {
             }
             self.close_shortcuts();
         }
-        // Clicking outside a bar field returns focus to the editor.
-        if !matches!(area, Area::Find(_) | Area::FindBar) && self.focus != Focus::Editor && b == Button::Left {
+        // Clicking outside a bar field returns focus to the editor (clicks in the focused
+        // preview keep it there).
+        let in_preview = self.focus == Focus::Preview && matches!(area, Area::Preview | Area::PreviewLink(_));
+        if !matches!(area, Area::Find(_) | Area::FindBar) && self.focus != Focus::Editor && !in_preview && b == Button::Left {
             if self.find.goto.is_some() {
                 self.find.goto = None;
             }
@@ -292,22 +294,7 @@ impl App {
                 self.capture();
                 self.invalidate();
             }
-            (Button::Left, Area::PreviewLink(i)) => {
-                if let Some((_, url)) = self.preview.links.get(i) {
-                    let url = url.clone();
-                    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-                        platform::shell_open(&url);
-                    } else if !url.starts_with('#') {
-                        // Relative link: open the file next to the document.
-                        if let Some(dir) = self.doc().path.as_ref().and_then(|p| p.parent()) {
-                            let target = dir.join(url.split('#').next().unwrap_or(""));
-                            if target.is_file() {
-                                self.open_path(&target, None);
-                            }
-                        }
-                    }
-                }
-            }
+            (Button::Left, Area::PreviewLink(i)) => self.open_preview_link(i),
             (Button::Left, Area::VScroll) => {
                 let track = self.geom.vscroll;
                 let total = self.max_scroll();
@@ -847,12 +834,52 @@ impl App {
         self.popup_commands(&items);
     }
 
+    /// Whether a find, replace or go-to field has keyboard focus.
+    pub fn bar_focused(&self) -> bool {
+        matches!(self.focus, Focus::Find | Focus::Replace | Focus::Goto | Focus::FindButton(_)) && self.find.bar_height() > 0.0
+    }
+
+    /// F6 (Shift+F6 backwards): moves focus between the editor, the open find or go-to bar and
+    /// the Markdown preview.
+    pub fn cycle_region(&mut self, back: bool) -> bool {
+        let regions = self.f6_regions();
+        if regions.len() < 2 {
+            return false;
+        }
+        let i = self.region_of(self.focus);
+        let n = regions.len();
+        self.focus = regions[if back { (i + n - 1) % n } else { (i + 1) % n }];
+        // The preview starts with the pane itself; Tab goes to its first link.
+        if self.focus == Focus::Preview {
+            self.preview.focus_link = None;
+        }
+        self.invalidate();
+        true
+    }
+
+    /// Shift+F10 or the Menu key: the editor's context menu, at the caret.
+    pub fn keyboard_context_menu(&mut self) {
+        if self.focus != Focus::Editor || self.keys.is_some() || self.compare.is_some() {
+            return;
+        }
+        let r = self.caret_rects.first().copied().filter(|r| self.geom.text.contains(r.l, r.t)).unwrap_or(RectF::xywh(self.geom.text.l, self.geom.text.t, 0.0, 0.0));
+        let mut pt = windows::Win32::Foundation::POINT { x: (r.l * self.scale) as i32, y: (r.b * self.scale) as i32 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+        }
+        self.popup_at = Some((pt.x, pt.y));
+        self.text_context_menu();
+    }
+
     fn popup_commands(&mut self, items: &[Option<Command>]) {
         let menu = crate::ui::menu::build_popup(items, &self.keymap);
         crate::ui::menu::update_states(menu, &|id| self.menu_checked(id), &|id| self.menu_enabled(id));
         let mut pt = windows::Win32::Foundation::POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
+        }
+        if let Some((x, y)) = self.popup_at.take() {
+            pt = windows::Win32::Foundation::POINT { x, y };
         }
         let id = platform::track_popup(self.hwnd, menu, pt.x, pt.y);
         unsafe {
@@ -871,7 +898,7 @@ impl App {
         }
     }
 
-    fn status_click(&mut self, k: StatusKind) {
+    pub(super) fn status_click(&mut self, k: StatusKind) {
         let items: Vec<Option<Command>> = match k {
             StatusKind::Encoding => vec![
                 Some(Command::EncUtf8),
@@ -955,7 +982,30 @@ impl App {
         if self.keys.is_some() {
             return self.keys_key(vk, ctrl, shift, alt);
         }
-        if self.focus != Focus::Editor && self.find.bar_height() > 0.0 {
+        // F6 / Shift+F6 move between the editor and the find bar.
+        if VIRTUAL_KEY(vk) == VK_F6 && !ctrl && !alt {
+            return self.cycle_region(shift);
+        }
+        // Context menu from the keyboard.
+        if (VIRTUAL_KEY(vk) == VK_F10 && shift && !ctrl && !alt) || VIRTUAL_KEY(vk) == VK_APPS {
+            self.keyboard_context_menu();
+            return true;
+        }
+        if let Some(r) = self.chrome_key(vk, ctrl, shift, alt) {
+            return r;
+        }
+        if self.focus == Focus::Preview {
+            if self.preview_key(vk, ctrl, shift, alt) {
+                return true;
+            }
+            // Commands still work; editing keys do not reach the hidden caret.
+            if let Some(c) = self.keymap.lookup(KeyChord::new(ctrl, shift, alt, vk)) {
+                self.exec(c);
+                return true;
+            }
+            return false;
+        }
+        if self.bar_focused() {
             // Commands that make sense from the bar.
             let chord = KeyChord::new(ctrl, shift, alt, vk);
             if let Some(c) = self.keymap.lookup(chord)
@@ -986,7 +1036,8 @@ impl App {
             self.exec(c);
             return true;
         }
-        if alt {
+        // Editing keys never reach the hidden editor caret from a bar button.
+        if alt || matches!(self.focus, Focus::FindButton(_)) {
             return false;
         }
         if self.compare.is_some() {
@@ -1118,7 +1169,10 @@ impl App {
             self.keys_char(c);
             return;
         }
-        if self.focus != Focus::Editor && self.find.bar_height() > 0.0 {
+        if matches!(self.focus, Focus::Preview | Focus::TabStrip(_) | Focus::Status(_) | Focus::CompareRight | Focus::CompareButton(_)) {
+            return;
+        }
+        if self.bar_focused() {
             self.bar_char(c);
             return;
         }

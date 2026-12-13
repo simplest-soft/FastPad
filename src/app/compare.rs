@@ -57,6 +57,14 @@ pub struct CompareState {
     pub char_cache: HashMap<usize, CharRanges>,
     pub hits: Vec<(RectF, CompareButton)>,
     pub current: Option<usize>,
+    /// Both texts as ropes (one line per compared line), for screen readers.
+    pub left_rope: ropey::Rope,
+    pub right_rope: ropey::Rope,
+    /// As last painted: the two panes, the gutter width and the text rows shown
+    /// (row index, top).
+    pub panes: [RectF; 2],
+    pub gutter_w: f32,
+    pub shown: Vec<(usize, f32)>,
 }
 
 impl CompareState {
@@ -76,6 +84,33 @@ impl CompareState {
         };
         self.char_cache.insert(row, res.clone());
         res
+    }
+
+    /// Rows of difference `i`: from its first row to the next difference or equal row.
+    pub fn diff_rows(&self, i: usize) -> Range<usize> {
+        let start = self.diffs[i];
+        let stop = self.diffs.get(i + 1).copied().unwrap_or(self.rows.len());
+        let end = (start..stop).find(|&r| self.rows[r].kind == HunkKind::Equal).unwrap_or(stop);
+        start..end
+    }
+
+    /// A spoken description of difference `i`, such as "Changed: left lines 3 to 4, right line 3".
+    pub fn describe_diff(&self, i: usize) -> String {
+        let rows = &self.rows[self.diff_rows(i)];
+        let lines = |side: &str, it: &mut dyn Iterator<Item = usize>| -> Option<String> {
+            let v: Vec<usize> = it.collect();
+            let (a, b) = (*v.first()? + 1, *v.last()? + 1);
+            Some(if a == b { format!("{side} line {a}") } else { format!("{side} lines {a} to {b}") })
+        };
+        let left = lines("left", &mut rows.iter().filter_map(|r| r.l));
+        let right = lines("right", &mut rows.iter().filter_map(|r| r.r));
+        let kind = match rows.first().map(|r| r.kind) {
+            Some(HunkKind::Added) => "Added",
+            Some(HunkKind::Deleted) => "Deleted",
+            _ => "Changed",
+        };
+        let parts: Vec<String> = [left, right].into_iter().flatten().collect();
+        format!("{kind}: {}", parts.join(", "))
     }
 }
 
@@ -245,6 +280,8 @@ impl App {
         let (rows, diffs) = rows_from_hunks(&hunks);
         c.rows = rows;
         c.diffs = diffs;
+        c.left_rope = ropey::Rope::from_str(&left.join("\n"));
+        c.right_rope = ropey::Rope::from_str(&right.join("\n"));
         c.left_lines = left;
         c.right_lines = right;
         c.char_cache.clear();
@@ -262,8 +299,7 @@ impl App {
     }
 
     pub fn compare_nav(&mut self, forward: bool) {
-        let visible = self.compare_visible_rows();
-        let Some(c) = &mut self.compare else { return };
+        let Some(c) = &self.compare else { return };
         if c.diffs.is_empty() {
             return;
         }
@@ -283,11 +319,20 @@ impl App {
                 }
             }
         };
-        c.current = Some(next);
-        let row = c.diffs[next];
-        c.scroll = (row as f64 - (visible as f64 / 3.0)).max(0.0);
-        let n = c.diffs.len();
-        self.set_status(format!("Difference {} of {n}", next + 1));
+        self.compare_goto(next);
+    }
+
+    /// Makes difference `i` the current one and scrolls to it.
+    pub fn compare_goto(&mut self, i: usize) {
+        let visible = self.compare_visible_rows();
+        let Some(c) = &mut self.compare else { return };
+        if i >= c.diffs.len() {
+            return;
+        }
+        c.current = Some(i);
+        c.scroll = (c.diffs[i] as f64 - (visible as f64 / 3.0)).max(0.0);
+        let msg = format!("Difference {} of {}. {}", i + 1, c.diffs.len(), c.describe_diff(i));
+        self.set_status(msg);
     }
 
     /// Reloads both sides from their open documents and recomputes.

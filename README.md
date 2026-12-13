@@ -45,6 +45,12 @@ cargo test --release --features testkit -- --test-threads=1
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\package.ps1
 ```
 
+## Accessibility
+
+Screen reader support through UI Automation, Windows contrast themes, text size and text cursor
+settings, and full keyboard use. See the [user guide](docs/USER_GUIDE.md#accessibility) and the
+[accessibility audit](ACCESSIBILITY_AUDIT.md), which also lists what is not yet covered.
+
 ## Privacy
 
 Lightpad is 100% offline and makes no network connections. It collects no data; your

@@ -1,6 +1,7 @@
 //! Find bar keyboard handling, its text fields, counters and edge cases; the Direct2D renderer.
 
 use lightpad::app::Focus;
+use lightpad::app::find::FindButton;
 use lightpad::editor::Selection;
 use lightpad::shortcuts::Command;
 use lightpad::syntax::Lang;
@@ -103,12 +104,50 @@ fn find_bar_option_keys_enter_and_tab() {
     t.key("Ctrl+Enter");
     assert_eq!(t.text(), "x 1 1 x");
     t.wait_work(10);
+    // After the fields, Tab goes through every button of the bar, then back to the find field.
+    t.key("Tab");
+    t.with(|a| assert_eq!(a.focus, Focus::FindButton(FindButton::Case)));
+    // Space and Enter press the focused button; typing does nothing there.
+    t.key("Space");
+    t.type_text(" ");
+    t.with(|a| assert!(a.find.case));
+    t.key("Enter");
+    t.with(|a| assert!(!a.find.case));
+    assert!(!t.key("Ctrl+Space"));
+    assert!(!t.key("Left"));
+    for _ in 0..9 {
+        t.key("Tab");
+    }
+    t.with(|a| assert_eq!(a.focus, Focus::FindButton(FindButton::Close)));
     t.key("Tab");
     t.with(|a| assert_eq!(a.focus, Focus::Find));
-    // Without the replace row, Tab stays in the find field.
+    t.key("Shift+Tab");
+    t.with(|a| assert_eq!(a.focus, Focus::FindButton(FindButton::Close)));
+    // The focused button has a focus ring.
+    t.with(|a| {
+        a.focused = true;
+        a.render();
+    });
+    let (r, accent) = t.with(|a| (a.find.hits.iter().find(|(_, b)| *b == FindButton::Close).unwrap().0, a.pal.accent));
+    assert_eq!(t.pixel(r.l + 0.5, r.t + r.h() / 2.0), Some(accent));
+    // Without the replace row, its controls leave the Tab order.
     t.with(|a| a.find.replace = false);
     t.key("Tab");
     t.with(|a| assert_eq!(a.focus, Focus::Find));
+    t.key("Tab");
+    t.key("Tab");
+    t.with(|a| assert_eq!(a.focus, Focus::FindButton(FindButton::Word)));
+    // Pressing Close returns to the editor.
+    t.with(|a| a.focus = Focus::FindButton(FindButton::Close));
+    t.key("Enter");
+    t.with(|a| assert_eq!(a.focus, Focus::Editor));
+    // Go to line: the field and its close button.
+    t.key("Ctrl+G");
+    t.key("Tab");
+    t.with(|a| assert_eq!(a.focus, Focus::FindButton(FindButton::Close)));
+    t.type_text("x");
+    t.key("Tab");
+    t.with(|a| assert_eq!(a.focus, Focus::Goto));
     t.key("Escape");
     t.with(|a| assert_eq!(a.focus, Focus::Editor));
 }

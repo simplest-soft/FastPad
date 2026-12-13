@@ -142,11 +142,43 @@ applies the changes immediately. Invalid values are reported and ignored.
 | `startup_new_tab` | `true` | open an empty tab when nothing is restored |
 | `large_file_warning_mb` | `512` | |
 | `caret_blink` | `true` | |
+| `follow_text_size` | `true` | Make the editor and preview text larger with Windows' Text size setting |
 | `renderer` | `"gdi"` | `"gdi"` (fastest start), `"direct2d"`, or `"auto"` (the default, currently GDI) |
 | `syntax_highlighting` | `true` | |
 | `markdown_preview_width` | `0.5` | 0.15 to 0.85 |
 | `formatters` | `{}` | language id to command |
 | `shortcuts` | `{}` | command id to key; written by the F1 shortcuts editor, see [SHORTCUTS.md](SHORTCUTS.md) |
+
+## Accessibility
+
+- **Screen readers.** Lightpad describes its window to Narrator, NVDA and other tools through
+  Microsoft UI Automation: the tabs, the find bar and its options, the editor text (read by
+  character, word and line, with the caret, selection, font and syntax colours), the Markdown preview
+  and its links, the compare view (both sides and a list of the differences), the keyboard
+  shortcuts editor and the status bar. Status messages such as "Replaced 3 occurrence(s)." are
+  announced.
+- **Keyboard.** Everything can be done from the keyboard; see [SHORTCUTS.md](SHORTCUTS.md). In
+  addition:
+  - **F6** (or **Shift+F6**) moves between the editor, the open find or go-to bar, the
+    Markdown preview, the tab strip and the status bar. In the tab strip and the status bar,
+    the arrow keys move between items, **Enter** or **Space** activates one, **Delete** closes
+    the focused tab and **Esc** returns to the editor.
+  - In the compare view, **Tab** moves between the two sides and the toolbar buttons.
+  - In the find bar, **Tab** and **Shift+Tab** go through the fields and every button;
+    **Space** or **Enter** presses the button with the focus ring.
+  - In the preview, the arrow keys, **Page Up**/**Page Down** and **Ctrl+Home**/**Ctrl+End**
+    scroll, **Tab** moves between links, **Enter** opens one and **Esc** returns to the editor.
+  - **Shift+F10** or the **Menu** key opens the editor's context menu at the caret.
+- **Contrast themes.** When a Windows contrast theme is on (Settings > Accessibility > Contrast
+  themes), Lightpad uses its colours instead of its own theme and drops syntax colours.
+- **Text size.** Lightpad follows Settings > Accessibility > Text size, including the editor and
+  preview text (set `follow_text_size` to `false` to keep the editor at `font_size`). The editor
+  and preview also have their own zoom (Ctrl+=, Ctrl+-, Ctrl+0).
+- **Selections** are outlined (in grey while the editor does not have focus), so they stay
+  visible against the page.
+- **Text cursor.** Lightpad follows the text cursor thickness and blinking settings
+  (Settings > Accessibility > Text cursor); Magnifier can follow the caret, also in the find
+  fields.
 
 ## Where data is kept
 

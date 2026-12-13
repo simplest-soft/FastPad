@@ -17,7 +17,9 @@
     5. Hard kill (crash) with unsaved text: the text is recovered after restart.
     6. Idle: no CPU use over 2 seconds; private memory.
     7. A broken settings.json does not stop startup.
-    8. --dump-session on an empty folder.
+    8. UI Automation (what screen readers see): tabs, editor text and its attributes, find bar
+       controls and fields, preview links.
+    9. --dump-session on an empty folder.
 #>
 [CmdletBinding()]
 param(
@@ -290,8 +292,85 @@ try {
         Check 'settings file left as the user wrote it' ([IO.File]::ReadAllText((Join-Path $bad 'settings.json')) -eq '{ "font_size": "huge", ')
     }
 
-    # 8. --dump-session on a new folder.
-    Write-Host '8. --dump-session'
+    # 8. UI Automation, through the same client API screen readers use.
+    Write-Host '8. UI Automation'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $ua = [System.Windows.Automation.AutomationElement]
+    $tree = [System.Windows.Automation.TreeScope]::Descendants
+    function Find-Element($Parent, [string]$Name) {
+        $c = New-Object System.Windows.Automation.PropertyCondition($ua::NameProperty, $Name)
+        return $Parent.FindFirst($tree, $c)
+    }
+    $uiaFile = Join-Path $files 'uia.txt'
+    [IO.File]::WriteAllText($uiaFile, "hello world`r`nsecond line")
+    $uiaMd = Join-Path $files 'uia.md'
+    [IO.File]::WriteAllText($uiaMd, "# Notes`r`n`r`nSee [the site](https://example.com/e2e).`r`n")
+    $p7 = Start-App @($uiaMd, $uiaFile) (Join-Path $work 'uia-data')
+    $h7 = Wait-Window $p7
+    Check 'window for UI Automation' ($h7 -ne [IntPtr]::Zero)
+    if ($h7 -ne [IntPtr]::Zero) {
+        $win = $ua::FromHandle($h7)
+        $script:ed = $null
+        Check 'editor exposed as a document' (Wait-Until { $script:ed = Find-Element $win 'Text editor'; $null -ne $script:ed })
+        if ($null -ne $script:ed) {
+            $ed = $script:ed
+            Check 'editor control type' ($ed.Current.ControlType -eq [System.Windows.Automation.ControlType]::Document) $ed.Current.ControlType.ProgrammaticName
+            Check 'editor has keyboard focus' ($ed.Current.HasKeyboardFocus)
+            $tp = $ed.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+            $text = $tp.DocumentRange.GetText(-1)
+            Check 'editor text readable' ($text -eq "hello world`r`nsecond line") ('(' + $text.Length + ' chars)')
+            $r = $tp.DocumentRange.Clone()
+            [void]$r.MoveEndpointByUnit([System.Windows.Automation.Text.TextPatternRangeEndpoint]::End, [System.Windows.Automation.Text.TextUnit]::Line, -1)
+            Check 'text range moves by line' ($r.GetText(-1) -eq "hello world`r`n")
+            Check 'selection readable' (@($tp.GetSelection()).Count -ge 1)
+            $rects = $r.GetBoundingRectangles()
+            Check 'text range has screen rectangles' (@($rects).Count -ge 1)
+            $font = $tp.DocumentRange.GetAttributeValue([System.Windows.Automation.TextPattern]::FontNameAttribute)
+            Check 'text attributes (font name)' ($font -is [string] -and $font.Length -gt 0) ('(' + $font + ')')
+        }
+        $tabs = Find-Element $win 'Open documents'
+        Check 'tab list' ($null -ne $tabs -and $tabs.Current.ControlType -eq [System.Windows.Automation.ControlType]::Tab)
+        $tab = Find-Element $win 'uia.txt'
+        Check 'tab item selected' ($null -ne $tab -and $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected)
+        Check 'status bar' ($null -ne (Find-Element $win 'Status'))
+        $newTab = Find-Element $win 'New tab'
+        Check 'tab strip is keyboard focusable' ($null -ne $newTab -and $newTab.Current.IsKeyboardFocusable)
+        if ($null -ne $newTab) {
+            $newTab.SetFocus()
+            Check 'focus moves to the tab strip' (Wait-Until { (Find-Element $win 'New tab').Current.HasKeyboardFocus })
+            $script:ed.SetFocus()
+        }
+        Invoke-Command $h7 'search.find'
+        $script:field = $null
+        Check 'find field' (Wait-Until { $script:field = Find-Element $win 'Find'; $null -ne $script:field })
+        if ($null -ne $script:field) {
+            $script:field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('second')
+            Check 'find field value set' (Wait-Until { $script:field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -eq 'second' })
+            $case = Find-Element $win 'Match case'
+            $toggle = $case.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            $toggle.Toggle()
+            Check 'toggle button' (Wait-Until { $toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On }) ('(' + $case.Current.AcceleratorKey + ')')
+            $next = Find-Element $win 'Next match'
+            $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Check 'invoke selects the match' (Wait-Until { $tp.GetSelection()[0].GetText(-1) -eq 'second' })
+            $ftp = $script:field.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+            Check 'find field has the text pattern' ($ftp.DocumentRange.GetText(-1) -eq 'second')
+        }
+        # The Markdown preview: its links are hyperlinks (not invoked here: that would open a browser).
+        Check 'markdown tab' (Select-Tab $h7 'uia.md')
+        Invoke-Command $h7 'view.markdown_preview'
+        $script:link = $null
+        Check 'preview link exposed' (Wait-Until { $script:link = Find-Element $win 'the site'; $null -ne $script:link })
+        if ($null -ne $script:link) {
+            Check 'link control type' ($script:link.Current.ControlType -eq [System.Windows.Automation.ControlType]::Hyperlink)
+            $lv = $script:link.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+            Check 'link address' ($lv -eq 'https://example.com/e2e') ('(' + $lv + ')')
+        }
+        Check 'clean exit' ((Close-App $p7 $h7) -eq 0)
+    }
+
+    # 9. --dump-session on a new folder.
+    Write-Host '9. --dump-session'
     $empty = Join-Path $work 'empty'
     New-Item -ItemType Directory -Path $empty | Out-Null
     $s = Get-Session $empty

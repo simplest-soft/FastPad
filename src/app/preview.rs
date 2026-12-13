@@ -42,6 +42,14 @@ pub struct PreviewState {
     pub hover_link: Option<usize>,
     /// (source line, y) of top-level blocks, for scroll sync.
     pub anchors: Vec<(usize, f32)>,
+    /// Plain text of the preview, for UI Automation.
+    pub text: String,
+    /// (first character in `text`, characters, index in `items`) of each text item.
+    pub text_items: Vec<(usize, usize, usize)>,
+    /// The text of each entry of `links`.
+    pub link_names: Vec<String>,
+    /// The link with keyboard focus (index in `links`).
+    pub focus_link: Option<usize>,
     fonts: Option<PFonts>,
 }
 
@@ -84,6 +92,14 @@ struct Builder<'a> {
     links: Vec<(RectF, String)>,
     pal: &'a Palette,
     mono_family: String,
+    /// The preview's text in reading order, for screen readers.
+    text: String,
+    /// Characters in `text`.
+    chars: usize,
+    /// (first character in `text`, characters, item index) of each text item.
+    text_items: Vec<(usize, usize, usize)>,
+    /// The text of each link rectangle.
+    link_names: Vec<String>,
 }
 
 impl App {
@@ -116,11 +132,22 @@ impl App {
             return;
         }
         if self.preview.fonts.is_none() || self.preview.font_gen != self.font_gen {
-            self.preview.fonts = Some(make_fonts(&self.dw, &self.settings.font_family, self.zoom));
+            self.preview.fonts = Some(make_fonts(&self.dw, &self.settings.font_family, self.zoom, self.content_scale()));
         }
         let nodes = markdown::parse(&self.doc().editor.text());
         let fonts = self.preview.fonts.take().unwrap();
-        let mut b = Builder { dw: &self.dw, f: &fonts, items: Vec::new(), links: Vec::new(), pal: &self.pal, mono_family: self.settings.font_family.clone() };
+        let mut b = Builder {
+            dw: &self.dw,
+            f: &fonts,
+            items: Vec::new(),
+            links: Vec::new(),
+            pal: &self.pal,
+            mono_family: self.settings.font_family.clone(),
+            text: String::new(),
+            chars: 0,
+            text_items: Vec::new(),
+            link_names: Vec::new(),
+        };
         let inner = (width - 2.0 * PAD).max(40.0);
         let mut y = PAD;
         let mut anchors = Vec::new();
@@ -128,8 +155,11 @@ impl App {
             anchors.push((n.line, y));
             y = b.node(n, PAD, y, inner, 0);
         }
-        let (items, links) = (b.items, b.links);
+        let (items, links, text, text_items, link_names) = (b.items, b.links, b.text, b.text_items, b.link_names);
         let p = &mut self.preview;
+        p.text = text;
+        p.text_items = text_items;
+        p.link_names = link_names;
         p.fonts = Some(fonts);
         p.items = items;
         p.links = links;
@@ -141,6 +171,7 @@ impl App {
         p.width = width;
         p.font_gen = self.font_gen;
         p.hover_link = None;
+        p.focus_link = p.focus_link.filter(|&i| i < p.links.len());
     }
 
     pub fn paint_preview(&mut self, area: RectF) {
@@ -179,7 +210,138 @@ impl App {
         {
             s.fill(RectF::new(area.l + r.l, r.b + off_y - 1.0, area.l + r.r, r.b + off_y), self.pal.link);
         }
-        s.pop_clip();
+        // Keyboard focus: a border around the pane, and an outline around the focused link.
+        if self.focus == super::Focus::Preview && self.focused {
+            let focus_link = self.preview.focus_link.map(|i| self.preview_link_group(i));
+            for r in focus_link.unwrap_or_default().iter().filter_map(|&i| self.preview.links.get(i)).map(|(r, _)| *r) {
+                let b = RectF::new(area.l + r.l - 2.0, r.t + off_y - 1.0, area.l + r.r + 2.0, r.b + off_y + 1.0);
+                super::paint::outline(&mut self.surface, b, 2.0, self.pal.accent);
+            }
+            super::paint::outline(&mut self.surface, area, 2.0, self.pal.accent);
+        }
+        self.surface.pop_clip();
+    }
+
+    /// The rectangles (indexes in `links`) of the link that rectangle `i` belongs to: a link
+    /// that wraps has one rectangle per line.
+    pub fn preview_link_group(&self, i: usize) -> Vec<usize> {
+        let p = &self.preview;
+        let same = |a: usize, b: usize| p.links[a].1 == p.links[b].1 && p.link_names.get(a) == p.link_names.get(b);
+        let mut first = i;
+        while first > 0 && same(first - 1, first) && p.links[first - 1].0.t < p.links[first].0.t {
+            first -= 1;
+        }
+        let mut v = vec![first];
+        while let Some(&last) = v.last() {
+            if last + 1 < p.links.len() && same(last, last + 1) && p.links[last + 1].0.t > p.links[last].0.t {
+                v.push(last + 1);
+            } else {
+                break;
+            }
+        }
+        v
+    }
+
+    /// First rectangle of every link, in reading order.
+    pub fn preview_link_starts(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < self.preview.links.len() {
+            v.push(i);
+            i += self.preview_link_group(i).len().max(1);
+        }
+        v
+    }
+
+    /// Opens link `i` like a click: web and mail links in the browser, relative links to
+    /// files next to the document.
+    pub fn open_preview_link(&mut self, i: usize) {
+        let Some((_, url)) = self.preview.links.get(i) else { return };
+        let url = url.clone();
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            crate::platform::shell_open(&url);
+        } else if !url.starts_with('#')
+            && let Some(dir) = self.doc().path.as_ref().and_then(|p| p.parent())
+        {
+            // A relative link: the file next to the document.
+            let target = dir.join(url.split('#').next().unwrap_or(""));
+            if target.is_file() {
+                self.open_path(&target, None);
+            }
+        }
+    }
+
+    /// Keys while the preview has focus (F6): scrolling, Tab between links, Enter to open one,
+    /// Esc back to the editor. Returns true when handled.
+    pub fn preview_key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        if alt {
+            return false;
+        }
+        let Some(area) = self.geom.preview else { return false };
+        let page = (area.h() * 0.9).max(20.0);
+        let step = 40.0;
+        match VIRTUAL_KEY(vk) {
+            VK_UP if !ctrl => self.preview.scroll -= step,
+            VK_DOWN if !ctrl => self.preview.scroll += step,
+            VK_PRIOR => self.preview.scroll -= page,
+            VK_NEXT => self.preview.scroll += page,
+            VK_HOME if ctrl => self.preview.scroll = 0.0,
+            VK_END if ctrl => self.preview.scroll = self.preview.height,
+            VK_TAB if !ctrl => {
+                let starts = self.preview_link_starts();
+                if starts.is_empty() {
+                    return true;
+                }
+                let cur = self.preview.focus_link.map(|i| self.preview_link_group(i)[0]);
+                let pos = cur.and_then(|c| starts.iter().position(|&s| s == c));
+                let next = match (pos, shift) {
+                    (None, false) => 0,
+                    (None, true) => starts.len() - 1,
+                    (Some(p), false) => (p + 1) % starts.len(),
+                    (Some(p), true) => (p + starts.len() - 1) % starts.len(),
+                };
+                self.preview_focus_link(starts[next]);
+            }
+            VK_RETURN => {
+                if let Some(i) = self.preview.focus_link {
+                    self.open_preview_link(i);
+                }
+            }
+            VK_ESCAPE => self.focus = super::Focus::Editor,
+            _ => return false,
+        }
+        let max = (self.preview.height - area.h()).max(0.0);
+        self.preview.scroll = self.preview.scroll.clamp(0.0, max);
+        self.invalidate();
+        true
+    }
+
+    /// Scrolls the preview so that character `pos` of its text (as read by screen readers) is
+    /// on screen.
+    pub fn preview_scroll_to(&mut self, pos: usize) {
+        let Some(area) = self.geom.preview else { return };
+        let p = &self.preview;
+        let item = p.text_items.iter().rev().find(|&&(start, _, _)| start <= pos).map(|&(_, _, i)| i);
+        let Some(PItem::Text { y, layout, .. }) = item.and_then(|i| p.items.get(i)) else { return };
+        let h = gfx::layout_metrics(layout).height;
+        if *y < p.scroll || y + h > p.scroll + area.h() {
+            let max = (p.height - area.h()).max(0.0);
+            self.preview.scroll = (y - area.h() / 3.0).clamp(0.0, max);
+            self.invalidate();
+        }
+    }
+
+    /// Gives link `i` keyboard focus and scrolls it into view.
+    pub fn preview_focus_link(&mut self, i: usize) {
+        let Some(area) = self.geom.preview else { return };
+        let Some((r, _)) = self.preview.links.get(i) else { return };
+        self.focus = super::Focus::Preview;
+        self.preview.focus_link = Some(i);
+        if r.t < self.preview.scroll || r.b > self.preview.scroll + area.h() {
+            self.preview.scroll = (r.t - area.h() / 3.0).max(0.0);
+        }
+        self.invalidate();
     }
 
     /// Link under a point in the preview pane (pane-relative coordinates).
@@ -198,8 +360,8 @@ impl App {
     }
 }
 
-fn make_fonts(dw: &Dw, mono: &str, zoom: f32) -> PFonts {
-    let z = 1.0 + zoom / 11.0;
+fn make_fonts(dw: &Dw, mono: &str, zoom: f32, scale: f32) -> PFonts {
+    let z = (1.0 + zoom / 11.0) * scale;
     let f = |fam: &str, size: f32, bold: bool| {
         let fmt = dw.text_format(fam, "Segoe UI", size * z, bold, false).expect("format");
         unsafe {
@@ -219,6 +381,7 @@ impl Builder<'_> {
     /// Lays out runs; returns the layout and its height.
     fn runs(&mut self, runs: &[Run], fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, default: Color) -> f32 {
         let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let start = self.note_text(&text);
         let Ok(l) = self.dw.layout_str(&text, fmt, w, 100_000.0) else { return 0.0 };
         let mono = HSTRING::from(self.mono_family.as_str());
         let mut pos = 0u32;
@@ -248,21 +411,37 @@ impl Builder<'_> {
             }
             pos += len;
         }
+        let units: Vec<u16> = text.encode_utf16().collect();
         for (p, n, u) in link_ranges {
+            let name = String::from_utf16_lossy(&units[p as usize..(p + n) as usize]);
             for rr in gfx::range_rects(&l, p, n) {
                 self.links.push((RectF::new(rr.l + x, rr.t + y, rr.r + x, rr.b + y), u.clone()));
+                self.link_names.push(name.clone());
             }
         }
         let h = gfx::layout_metrics(&l).height;
+        self.text_items.push((start, text.chars().count(), self.items.len()));
         self.items.push(PItem::Text { x, y, layout: l, default });
         h
     }
 
+    /// Appends a text item's text (and a line break) to the screen reader text; returns where
+    /// it starts.
+    fn note_text(&mut self, text: &str) -> usize {
+        let start = self.chars;
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.chars += text.chars().count() + 1;
+        start
+    }
+
     fn plain(&mut self, text: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, slot: usize) -> f32 {
+        let start = self.note_text(text);
         let Ok(l) = self.dw.layout_str(text, fmt, w, 100_000.0) else { return 0.0 };
         let n = text.encode_utf16().count() as u32;
         gfx::set_effect(self.dw, &l, slot, 0, n);
         let h = gfx::layout_metrics(&l).height;
+        self.text_items.push((start, text.chars().count(), self.items.len()));
         self.items.push(PItem::Text { x, y, layout: l, default: self.pal.fg });
         h
     }
@@ -316,6 +495,11 @@ impl Builder<'_> {
                     };
                     let bf = self.f.bullet.clone();
                     self.plain(&marker, &bf, x + 4.0, y2, indent, SLOT_MUTED);
+                    // The marker and the item read as one line.
+                    if self.text.ends_with('\n') {
+                        self.text.pop();
+                        self.text.push(' ');
+                    }
                     let mut y3 = y2;
                     for (bi, c) in it.blocks.iter().enumerate() {
                         y3 = self.node(c, x + indent, y3, w - indent, depth + 1);

@@ -263,6 +263,28 @@ pub fn detect_indent<'a>(lines: impl Iterator<Item = &'a str>, tab_size: usize) 
     Some((true, best))
 }
 
+/// Recolours the `selected` byte ranges (sorted, not overlapping) of a line's syntax `spans`
+/// with `Tok::Selected`, so selected text keeps its contrast on the selection background.
+pub fn overlay_selected(spans: &[crate::syntax::Span], selected: &[(u32, u32)]) -> Vec<crate::syntax::Span> {
+    use crate::syntax::{Span, Tok};
+    let mut out = Vec::new();
+    for s in spans {
+        let mut start = s.start;
+        for &(a, b) in selected.iter().filter(|&&(a, b)| a < b && a < s.end && b > s.start) {
+            if a > start {
+                out.push(Span { start, end: a, tok: s.tok });
+            }
+            start = start.max(b);
+        }
+        if start < s.end {
+            out.push(Span { start, end: s.end, tok: s.tok });
+        }
+    }
+    out.extend(selected.iter().filter(|(a, b)| a < b).map(|&(a, b)| Span { start: a, end: b, tok: Tok::Selected }));
+    out.sort_by_key(|s| s.start);
+    out
+}
+
 pub fn group_thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();

@@ -1,6 +1,8 @@
 //! Application state and commands.
 
+pub mod a11y;
 pub mod bench;
+pub mod chrome;
 pub mod compare;
 pub mod find;
 pub mod input;
@@ -47,6 +49,7 @@ pub const TIMER_BLINK: usize = 1;
 pub const TIMER_CHECKPOINT: usize = 2;
 pub const TIMER_AUTOSCROLL: usize = 3;
 pub const TIMER_HIGHLIGHT: usize = 4;
+pub const TIMER_SETTINGS_RETRY: usize = 5;
 pub const BLINK_MS: u32 = 530;
 pub const BLINK_STOP_MS: u128 = 10_000;
 
@@ -90,6 +93,18 @@ pub enum Focus {
     Find,
     Replace,
     Goto,
+    /// The Markdown preview (reached with F6).
+    Preview,
+    /// A button of the find or go-to bar (reached with Tab from a field).
+    FindButton(find::FindButton),
+    /// An item of the tab strip (F6): a tab by index, then New tab, then the preview toggle.
+    TabStrip(usize),
+    /// A clickable status-bar item (F6).
+    Status(logic::StatusKind),
+    /// The right side of the comparison (the left side is `Editor`).
+    CompareRight,
+    /// A button of the compare view's toolbar.
+    CompareButton(compare::CompareButton),
 }
 
 /// Startup timestamps (ms since process creation).
@@ -137,6 +152,14 @@ pub struct App {
     pub focused: bool,
     pub frame_dirty: bool,
     pub caret_rects: Vec<RectF>,
+    /// Where the next popup menu opens (screen pixels), instead of at the mouse pointer.
+    pub popup_at: Option<(i32, i32)>,
+    /// The hidden system caret (x, y, width, height in pixels).
+    pub sys_caret: Option<(i32, i32, i32, i32)>,
+    /// One-line fields as last painted (node id, line area, x of each character boundary).
+    pub a11y_fields: Vec<(u32, RectF, Vec<f32>)>,
+    /// The caret of the focused field, as last painted.
+    pub field_caret: Option<RectF>,
     pub mouse: input::MouseState,
     pub goal_cols: Option<Vec<usize>>,
     pub work: work::Workers,
@@ -151,6 +174,12 @@ pub struct App {
     pub last_checkpoint_us: u64,
     pub pending_paths: Vec<PathBuf>,
     pub dark: bool,
+    /// What UI Automation clients see (shared with the providers' threads).
+    pub uia: crate::a11y::SharedRef,
+    /// Status bar items as last painted (area, kind, text), for UI Automation.
+    pub a11y_status: Vec<(RectF, logic::StatusKind, String)>,
+    /// Windows accessibility settings followed (contrast theme, caret, text size).
+    pub a11y: platform::A11ySettings,
     pub settings_errors: Vec<String>,
     pub bench: bench::BenchState,
     pub lcache: paint::LayoutCache,
@@ -179,7 +208,7 @@ impl App {
             Theme::System => platform::system_prefers_dark(),
         };
         let pal = if dark { Palette::dark() } else { Palette::light() };
-        let fonts = make_fonts(&dw, &settings, 0.0);
+        let fonts = make_fonts(&dw, &settings, 0.0, 1.0);
         let mut errors = settings_errors;
         errors.extend(key_errors);
         let settings_path = data_dir.join("settings.json");
@@ -231,6 +260,13 @@ impl App {
             last_checkpoint_us: 0,
             pending_paths: Vec::new(),
             dark,
+            a11y: platform::A11ySettings::default(),
+            uia: Default::default(),
+            popup_at: None,
+            sys_caret: None,
+            a11y_fields: Vec::new(),
+            field_caret: None,
+            a11y_status: Vec::new(),
             settings_errors: errors,
             bench: bench::BenchState::default(),
             lcache: paint::LayoutCache::default(),
@@ -257,6 +293,8 @@ impl App {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
+        // Screen readers announce status messages (results of find, replace, save...).
+        crate::a11y::uia::announce(&self.uia, &self.status_msg);
         self.invalidate();
     }
 
@@ -277,8 +315,16 @@ impl App {
             Theme::Light => false,
             Theme::System => platform::system_prefers_dark(),
         };
+        // A Windows contrast theme overrides the app theme.
+        self.pal = if self.a11y.high_contrast {
+            Palette::high_contrast(&platform::sys_color)
+        } else if dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        let dark = self.pal.dark;
         self.dark = dark;
-        self.pal = if dark { Palette::dark() } else { Palette::light() };
         self.slots = self.pal.slots();
         platform::set_dark_title_bar(self.hwnd, dark);
         menu::set_preferred_app_mode(dark);
@@ -289,7 +335,7 @@ impl App {
     }
 
     pub fn rebuild_fonts(&mut self) {
-        self.fonts = make_fonts(&self.dw, &self.settings, self.zoom);
+        self.fonts = make_fonts(&self.dw, &self.settings, self.zoom, self.ui_scale());
         self.font_gen += 1;
         self.view.clear();
         self.preview.invalidate();
@@ -311,7 +357,7 @@ impl App {
 
     /// Applies (re)loaded settings.
     pub fn apply_settings(&mut self, s: Settings) {
-        let fonts_changed = s.font_family != self.settings.font_family || s.font_size != self.settings.font_size;
+        let fonts_changed = s.font_family != self.settings.font_family || s.font_size != self.settings.font_size || s.follow_text_size != self.settings.follow_text_size;
         let theme_changed = s.theme != self.settings.theme;
         let keys_changed = s.shortcuts != self.settings.shortcuts;
         let renderer_changed = s.renderer != self.settings.renderer;
@@ -985,12 +1031,56 @@ impl App {
     pub fn reset_blink(&mut self) {
         self.last_input = Instant::now();
         self.caret_on = true;
+        // Windows can turn caret blinking off (Settings > Accessibility > Text cursor).
+        let Some(ms) = self.a11y.caret_blink_ms else { return };
         if self.settings.caret_blink && self.focused && !self.blinking {
             self.blinking = true;
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER_BLINK, BLINK_MS, None);
+                SetTimer(Some(self.hwnd), TIMER_BLINK, ms.max(BLINK_MS / 4), None);
             }
         }
+    }
+
+    /// The UI text scale (Windows "Text size"), applied to the tab bar, find bar, status bar
+    /// and shortcuts editor. The editor and preview have their own font size and zoom.
+    pub fn ui_scale(&self) -> f32 {
+        self.a11y.text_scale
+    }
+
+    /// Caret width in DIPs (Windows "Text cursor thickness").
+    pub fn caret_width(&self) -> f32 {
+        self.a11y.caret_width as f32
+    }
+
+    /// Applies Windows accessibility settings: contrast theme, caret and text size.
+    /// How much the Windows text size enlarges document text (editor and preview).
+    pub fn content_scale(&self) -> f32 {
+        if self.settings.follow_text_size { self.ui_scale() } else { 1.0 }
+    }
+
+    pub fn set_a11y_settings(&mut self, s: platform::A11ySettings) {
+        if s == self.a11y {
+            return;
+        }
+        let rescale = s.text_scale != self.a11y.text_scale;
+        self.a11y = s;
+        self.apply_theme();
+        if rescale {
+            self.rebuild_fonts();
+            self.layout_geom();
+        }
+        self.stop_blink();
+        self.reset_blink();
+        self.invalidate();
+    }
+
+    /// Reads the Windows accessibility settings again (on start and when they change).
+    pub fn refresh_system_settings(&mut self) {
+        // Tests set these explicitly, so results do not depend on the machine's settings.
+        if cfg!(feature = "testkit") {
+            return;
+        }
+        self.set_a11y_settings(platform::a11y_settings());
     }
 
     pub fn stop_blink(&mut self) {
@@ -1470,11 +1560,11 @@ impl App {
     }
 }
 
-pub fn make_fonts(dw: &Dw, s: &Settings, zoom: f32) -> Fonts {
-    let size = default_font_size_dip((s.font_size + zoom).max(4.0));
+pub fn make_fonts(dw: &Dw, s: &Settings, zoom: f32, ui_scale: f32) -> Fonts {
+    let size = default_font_size_dip((s.font_size + zoom).max(4.0)) * if s.follow_text_size { ui_scale } else { 1.0 };
     let editor = dw.text_format(&s.font_family, crate::config::FALLBACK_FONT, size, false, false).expect("text format");
-    let ui = dw.text_format("Segoe UI", "Tahoma", 12.0, false, false).expect("ui format");
-    let ui_bold = dw.text_format("Segoe UI", "Tahoma", 12.0, true, false).expect("ui format");
+    let ui = dw.text_format("Segoe UI", "Tahoma", 12.0 * ui_scale, false, false).expect("ui format");
+    let ui_bold = dw.text_format("Segoe UI", "Tahoma", 12.0 * ui_scale, true, false).expect("ui format");
     let (cw, lh, base) = dw.measure(&editor);
     let line_h = (lh * 1.15).round().max(lh.ceil());
     let pad = ((line_h - lh) / 2.0).floor();

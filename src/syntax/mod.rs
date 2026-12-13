@@ -36,9 +36,12 @@ pub enum Tok {
     Link,
     Code,
     Escape,
+    /// Selected text (never produced by a lexer): drawn in the selection foreground so it
+    /// keeps enough contrast on the selection background whatever its syntax colour.
+    Selected,
 }
 
-pub const TOK_COUNT: usize = 18;
+pub const TOK_COUNT: usize = 19;
 
 /// A coloured byte range within a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

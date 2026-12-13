@@ -48,6 +48,7 @@ struct RawSettings {
     startup_new_tab: Option<bool>,
     large_file_warning_mb: Option<i64>,
     caret_blink: Option<bool>,
+    follow_text_size: Option<bool>,
     renderer: Option<String>,
     syntax_highlighting: Option<bool>,
     markdown_preview_width: Option<f64>,
@@ -76,6 +77,8 @@ pub struct Settings {
     pub startup_new_tab: bool,
     pub large_file_warning_mb: u64,
     pub caret_blink: bool,
+    /// Scale the editor font by the Windows "Text size" setting.
+    pub follow_text_size: bool,
     pub renderer: Renderer,
     pub syntax_highlighting: bool,
     pub markdown_preview_width: f32,
@@ -108,6 +111,7 @@ impl Default for Settings {
             startup_new_tab: true,
             large_file_warning_mb: 512,
             caret_blink: true,
+            follow_text_size: true,
             renderer: Renderer::Gdi,
             syntax_highlighting: true,
             markdown_preview_width: 0.5,
@@ -242,6 +246,9 @@ impl Settings {
         if let Some(v) = raw.caret_blink {
             s.caret_blink = v;
         }
+        if let Some(v) = raw.follow_text_size {
+            s.follow_text_size = v;
+        }
         if let Some(v) = raw.renderer {
             match v.to_ascii_lowercase().as_str() {
                 "gdi" | "default" | "auto" => s.renderer = Renderer::Gdi,
@@ -296,6 +303,7 @@ const KNOWN_KEYS: &[&str] = &[
     "startup_new_tab",
     "large_file_warning_mb",
     "caret_blink",
+    "follow_text_size",
     "renderer",
     "syntax_highlighting",
     "markdown_preview_width",
@@ -327,6 +335,7 @@ fn merge(dst: &mut RawSettings, src: RawSettings) {
         startup_new_tab,
         large_file_warning_mb,
         caret_blink,
+        follow_text_size,
         renderer,
         syntax_highlighting,
         markdown_preview_width,
@@ -421,6 +430,8 @@ pub fn default_settings_text() -> String {
     "startup_new_tab": true,
     "large_file_warning_mb": 512,
     "caret_blink": true,
+    // Make the editor text larger with the Windows "Text size" setting.
+    "follow_text_size": true,
     "renderer": "gdi",
     "syntax_highlighting": true,
     "markdown_preview_width": 0.5,

@@ -556,13 +556,64 @@ pub fn set_context_menu(install: bool, exe: &Path) -> Result<(), String> {
 
 /// Reads AppsUseLightTheme (true = dark mode).
 pub fn system_prefers_dark() -> bool {
+    user_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme") == Some(0)
+}
+
+/// A DWORD value under HKEY_CURRENT_USER.
+fn user_dword(key: &str, name: &str) -> Option<u32> {
     use windows::Win32::System::Registry::*;
-    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let name = wide("AppsUseLightTheme");
-    let mut data: u32 = 1;
+    let (key, name) = (wide(key), wide(name));
+    let mut data: u32 = 0;
     let mut size: u32 = 4;
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None, Some(&mut data as *mut u32 as *mut _), Some(&mut size)) };
-    r.is_ok() && data == 0
+    r.is_ok().then_some(data)
+}
+
+// ------------------------------------------------------------------ accessibility settings
+
+/// Windows accessibility settings Lightpad follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct A11ySettings {
+    /// A contrast theme (high contrast) is on.
+    pub high_contrast: bool,
+    /// Caret blink interval in ms; `None` when blinking is turned off.
+    pub caret_blink_ms: Option<u32>,
+    /// "Text cursor thickness", in pixels at 100 % scaling (1 to 20).
+    pub caret_width: u32,
+    /// "Text size" (Settings > Accessibility), 1.0 to 2.25.
+    pub text_scale: f32,
+}
+
+impl Default for A11ySettings {
+    fn default() -> Self {
+        A11ySettings { high_contrast: false, caret_blink_ms: Some(530), caret_width: 1, text_scale: 1.0 }
+    }
+}
+
+/// Reads the current Windows accessibility settings.
+pub fn a11y_settings() -> A11ySettings {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let mut width: u32 = 1;
+    let blink;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _ = SystemParametersInfoW(SPI_GETCARETWIDTH, 0, Some(&mut width as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        blink = GetCaretBlinkTime();
+    }
+    let scale = user_dword("Software\\Microsoft\\Accessibility", "TextScaleFactor").unwrap_or(100);
+    A11ySettings {
+        high_contrast: hc.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0,
+        caret_blink_ms: (blink != 0 && blink != u32::MAX).then_some(blink),
+        caret_width: width.clamp(1, 20),
+        text_scale: (scale.clamp(100, 225) as f32) / 100.0,
+    }
+}
+
+/// A Windows system colour (`GetSysColor` index).
+pub fn sys_color(index: i32) -> crate::ui::gfx::Color {
+    use windows::Win32::Graphics::Gdi::{GetSysColor, SYS_COLOR_INDEX};
+    crate::ui::gfx::Color::from_colorref(unsafe { GetSysColor(SYS_COLOR_INDEX(index)) })
 }
 
 // ------------------------------------------------------------------ window helpers

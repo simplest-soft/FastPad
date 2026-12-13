@@ -58,17 +58,18 @@ impl App {
     /// Recomputes the window areas.
     pub fn layout_geom(&mut self) {
         let (w, h) = self.client;
-        let mut g = Geom { tab_bar: RectF::new(0.0, 0.0, w, TAB_H), ..Default::default() };
-        let mut top = TAB_H;
-        let bar_h = self.find.bar_height();
+        let u = self.ui_scale();
+        let mut g = Geom { tab_bar: RectF::new(0.0, 0.0, w, TAB_H * u), ..Default::default() };
+        let mut top = TAB_H * u;
+        let bar_h = self.find.bar_height() * u;
         if bar_h > 0.0 {
             g.find_bar = Some(RectF::new(0.0, top, w, top + bar_h));
             top += bar_h;
         }
         let mut bottom = h;
         if self.settings.show_status_bar {
-            g.status = Some(RectF::new(0.0, h - STATUS_H, w, h));
-            bottom -= STATUS_H;
+            g.status = Some(RectF::new(0.0, h - STATUS_H * u, w, h));
+            bottom -= STATUS_H * u;
         }
         bottom = bottom.max(top);
         g.content = RectF::new(0.0, top, w, bottom);
@@ -318,6 +319,7 @@ impl App {
         let a = self.docs.active();
         self.ensure_loaded(a);
         self.layout_geom();
+        self.fix_focus();
         self.refresh_matches();
         let (w, h) = self.client;
         let pw = (w * self.scale).ceil() as u32;
@@ -326,6 +328,8 @@ impl App {
             return;
         }
         self.caret_rects.clear();
+        self.a11y_fields.clear();
+        self.field_caret = None;
         self.paint_tabs();
         if self.find.bar_height() > 0.0 {
             self.paint_find_bar();
@@ -350,6 +354,15 @@ impl App {
         if let Some(s) = self.geom.status {
             self.paint_status(s);
         }
+        // Focus ring of a tab, status item, compare button or compare side.
+        let chrome = matches!(self.focus, Focus::TabStrip(_) | Focus::Status(_) | Focus::CompareRight | Focus::CompareButton(_))
+            || (self.focus == Focus::Editor && self.compare.is_some() && self.keys.is_none());
+        if chrome
+            && self.focused
+            && let Some(r) = self.chrome_focus_rect()
+        {
+            outline(&mut self.surface, r, 2.0, self.pal.accent);
+        }
         // Direct2D frames include the carets (GDI draws them as an overlay when presenting).
         if self.surface.is_d2d() && self.caret_on {
             let rects = self.caret_rects.clone();
@@ -359,6 +372,7 @@ impl App {
         }
         let _ = self.surface.end();
         self.frame_dirty = false;
+        self.update_a11y();
     }
 
     /// A cached layout for UI text (tab titles, status items, line numbers).
@@ -452,7 +466,8 @@ impl App {
             } else if show_close {
                 self.draw_x(cr, fg, if hc { self.pal.button_hover } else { bg });
             }
-            closes.push(cr);
+            // The target is 24 x 24 DIPs (WCAG 2.5.8), larger than the drawn button.
+            closes.push(RectF::new(cr.l - 3.0, cr.t - 3.0, cr.r + 3.0, cr.b + 3.0));
         }
         // New-tab button.
         let end = slots.last().map(|s| s.x + s.w).unwrap_or(0.0).min(tabs_r - logic::NEW_TAB_W);
@@ -567,7 +582,8 @@ impl App {
         {
             let params = LayoutParams { dw: &self.dw, fmt: &self.fonts.editor, metrics: m, wrap_width: wrap, tab_width: self.doc().editor.tab_width };
             let mut hl = if syntax_on { self.hl.get_mut(&id) } else { None };
-            let mut spans_for = |first: usize, lines: &[String]| -> Vec<Vec<Span>> {
+            let selected: Vec<(usize, usize)> = self.docs.as_slice()[idx].editor.selections().iter().filter(|s| !s.is_empty()).map(|s| (s.start(), s.end())).collect();
+            let mut spans_for_lines = |first: usize, lines: &[String]| -> Vec<Vec<Span>> {
                 let Some(h) = hl.as_deref_mut() else { return Vec::new() };
                 if h.lang == crate::syntax::Lang::Plain {
                     return Vec::new();
@@ -583,6 +599,29 @@ impl App {
                     }
                     None => Vec::new(),
                 }
+            };
+            let mut spans_for = |first: usize, lines: &[String]| -> Vec<Vec<Span>> {
+                let spans = spans_for_lines(first, lines);
+                if selected.is_empty() {
+                    return spans;
+                }
+                // Selected text is drawn in the selection foreground (see `Tok::Selected`).
+                spans
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, line_spans)| {
+                        if line_spans.is_empty() {
+                            return line_spans;
+                        }
+                        let text = &lines[i];
+                        let ls = rope.line_to_char((first + i).min(rope.len_lines().saturating_sub(1)));
+                        let le = ls + text.chars().count();
+                        let byte_at = |c: usize| text.char_indices().nth(c).map(|(b, _)| b).unwrap_or(text.len()) as u32;
+                        let ranges: Vec<(u32, u32)> =
+                            selected.iter().filter(|&&(a, b)| a < le && b > ls).map(|&(a, b)| (byte_at(a.max(ls) - ls), byte_at(b.min(le) - ls))).collect();
+                        if ranges.is_empty() { line_spans } else { logic::overlay_selected(&line_spans, &ranges) }
+                    })
+                    .collect()
             };
             self.view.layout(&params, &rope, scroll, g.text.h(), self.font_gen, &mut spans_for);
         }
@@ -623,10 +662,16 @@ impl App {
             m,
             self.docs.as_slice()[idx].id,
         ));
-        let row_sig = |p: &editor_view::Placed| -> u64 {
+        let sel_parts_of = |p: &editor_view::Placed| -> Vec<(usize, usize, bool)> {
             let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
-            let sel_parts: Vec<(usize, usize, bool)> =
-                sels.iter().filter(|s| !s.is_empty() && s.end() >= ls && s.start() <= le).map(|s| (s.start().max(ls) - ls, s.end().min(le) - ls, s.end() > le)).collect();
+            sels.iter().filter(|s| !s.is_empty() && s.end() >= ls && s.start() <= le).map(|s| (s.start().max(ls) - ls, s.end().min(le) - ls, s.end() > le)).collect()
+        };
+        let all_parts: Vec<Vec<(usize, usize, bool)>> = placed.iter().map(sel_parts_of).collect();
+        let row_sig = |(k, p): (usize, &editor_view::Placed)| -> u64 {
+            let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
+            let sel_parts = &all_parts[k];
+            // The selection outline of a row depends on the rows above and below.
+            let near = (k.checked_sub(1).map(|i| &all_parts[i]), all_parts.get(k + 1));
             let match_parts: Vec<(usize, usize, bool)> = if show_matches {
                 let ms = &self.find.matches;
                 let first = ms.partition_point(|r| r.end < ls);
@@ -638,9 +683,9 @@ impl App {
             } else {
                 Vec::new()
             };
-            hash_of(&(p.line, p.entry.serial, caret_lines.contains(&p.line), active_lines.contains(&p.line), sel_parts, match_parts))
+            hash_of(&(p.line, p.entry.serial, caret_lines.contains(&p.line), active_lines.contains(&p.line), sel_parts, near, match_parts))
         };
-        let sigs: Vec<u64> = placed.iter().map(row_sig).collect();
+        let sigs: Vec<u64> = placed.iter().enumerate().map(row_sig).collect();
         let text_h = g.text.h();
         let fully_visible = |p: &editor_view::Placed| p.y >= -0.001 && p.y + p.entry.height(&m) <= text_h + 0.001;
         let tail = placed.last().map(|p| p.y + p.entry.height(&m)).unwrap_or(0.0);
@@ -750,31 +795,72 @@ impl App {
                     let b = r.end.min(le) - ls;
                     let b = if b == a { a + 1 } else { b };
                     for rr in editor_view::entry_range_rects(&p.entry, a, b, &m, wrap_cols) {
-                        s.fill(clip_row(RectF::new(tx + rr.l, ty + p.y + rr.t, tx + rr.r.max(rr.l + 2.0), ty + p.y + rr.b), p), c);
+                        let box_ = RectF::new(tx + rr.l, ty + p.y + rr.t, tx + rr.r.max(rr.l + 2.0), ty + p.y + rr.b);
+                        s.fill(clip_row(box_, p), c);
+                        // An outline too, so matches are not shown by colour alone.
+                        for edge in [
+                            RectF::new(box_.l, box_.t, box_.r, box_.t + 1.0),
+                            RectF::new(box_.l, box_.b - 1.0, box_.r, box_.b),
+                            RectF::new(box_.l, box_.t, box_.l + 1.0, box_.b),
+                            RectF::new(box_.r - 1.0, box_.t, box_.r, box_.b),
+                        ] {
+                            s.fill(clip_row(edge, p), self.pal.find_border);
+                        }
                     }
                 }
             }
         }
-        // Selections.
+        // Selections, outlined while the editor has focus.
         let sel_c = if focused_editor { self.pal.selection } else { self.pal.selection_inactive };
+        let border = Some(if focused_editor { self.pal.selection_border } else { self.pal.selection_border_inactive });
         for sel in sels.iter().filter(|s| !s.is_empty()) {
             if sel.end() < vis_start || sel.start() > vis_end {
                 continue;
             }
-            for (p, _) in placed.iter().zip(&dirty).filter(|(_, d)| **d) {
+            // Rectangles of the selection on every row on screen, in order (and their line).
+            let mut rects: Vec<(usize, RectF)> = Vec::new();
+            for (k, p) in placed.iter().enumerate() {
                 let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
                 if sel.end() < ls || sel.start() > le {
                     continue;
                 }
                 let a = sel.start().max(ls) - ls;
                 let b = sel.end().min(le) - ls;
-                for rr in editor_view::entry_range_rects(&p.entry, a, b, &m, wrap_cols) {
-                    s.fill(clip_row(RectF::new(tx + rr.l, ty + p.y + rr.t, tx + rr.r, ty + p.y + rr.b), p), sel_c);
-                }
+                let mut rs: Vec<RectF> =
+                    editor_view::entry_range_rects(&p.entry, a, b, &m, wrap_cols).iter().map(|rr| RectF::new(tx + rr.l, ty + p.y + rr.t, tx + rr.r, ty + p.y + rr.b)).collect();
                 // The line break is selected too.
                 if sel.end() > le {
                     let (ex, ey, _) = editor_view::entry_caret(&p.entry, p.entry.chars, &m, wrap_cols, 0.0);
-                    s.fill(clip_row(RectF::xywh(tx + ex, ty + p.y + ey, m.char_w * 0.6, m.line_h), p), sel_c);
+                    let eol = RectF::xywh(tx + ex, ty + p.y + ey, m.char_w * 0.6, m.line_h);
+                    match rs.last_mut() {
+                        Some(last) if (last.t - eol.t).abs() < 0.5 && (last.r - eol.l).abs() < 1.0 => last.r = eol.r,
+                        _ => rs.push(eol),
+                    }
+                }
+                rects.extend(rs.into_iter().filter(|r| r.r > r.l).map(|r| (k, r)));
+            }
+            for (j, &(k, r)) in rects.iter().enumerate() {
+                if !dirty[k] {
+                    continue;
+                }
+                let p = &placed[k];
+                s.fill(clip_row(r, p), sel_c);
+                let Some(bc) = border else { continue };
+                // On whole device pixels, so the line is never blended away.
+                let px = |v: f32| (v * self.scale).round() / self.scale;
+                let r = RectF::new(px(r.l), px(r.t), px(r.r), px(r.b));
+                let w = 1.0 / self.scale;
+                s.fill(clip_row(RectF::new(r.l, r.t, r.l + w, r.b), p), bc);
+                s.fill(clip_row(RectF::new(r.r - w, r.t, r.r, r.b), p), bc);
+                // Top and bottom edges where the row above or below is not selected.
+                let snap = |o: RectF| RectF::new(px(o.l), px(o.t), px(o.r), px(o.b));
+                let above = j.checked_sub(1).map(|i| snap(rects[i].1)).filter(|o| (o.b - r.t).abs() < 0.5);
+                for (l, rr) in uncovered(r.l, r.r, above) {
+                    s.fill(clip_row(RectF::new(l, r.t, rr, r.t + w), p), bc);
+                }
+                let below = rects.get(j + 1).map(|x| snap(x.1)).filter(|o| (o.t - r.b).abs() < 0.5);
+                for (l, rr) in uncovered(r.l, r.r, below) {
+                    s.fill(clip_row(RectF::new(l, r.b - w, rr, r.b), p), bc);
                 }
             }
         }
@@ -797,7 +883,8 @@ impl App {
         if focused_editor || self.mouse.selecting {
             for sel in &sels {
                 if let Some((x, y, h)) = self.view.caret_xy(&rope, sel.head, &m, wrap_cols) {
-                    let r = RectF::xywh(tx + x - 1.0, ty + y, 2.0, h);
+                    let cw = self.caret_width().max(2.0);
+                    let r = RectF::xywh(tx + x - cw / 2.0, ty + y, cw, h);
                     if r.r >= g.text.l && r.l <= g.text.r && r.b > g.text.t && r.t < g.text.b {
                         self.caret_rects.push(RectF::new(r.l.max(g.text.l), r.t.max(g.text.t), r.r.min(g.text.r), r.b.min(g.text.b)));
                     }
@@ -882,81 +969,97 @@ impl App {
         self.surface.fill(bar, self.pal.chrome_bg);
         self.surface.fill(RectF::new(bar.l, bar.b - 1.0, bar.r, bar.b), self.pal.border);
         let ui = self.fonts.ui.clone();
+        // Sizes follow the Windows "Text size" setting.
+        let u = self.ui_scale();
         let mut hits: Vec<(RectF, FindButton)> = Vec::new();
-        let row_h = 26.0;
-        let y0 = bar.t + 4.0;
+        let row_h = 26.0 * u;
+        let y0 = bar.t + 4.0 * u;
+        let ty = y0 + (row_h - self.fonts.ui_m.line_h) / 2.0;
         if self.find.goto.is_some() {
-            let w = self.text_at("Go to line:", &ui, 10.0, y0 + 5.0, 200.0, self.pal.fg);
-            let fr = RectF::xywh(20.0 + w, y0, 160.0, row_h);
+            let w = self.text_at("Go to line:", &ui, 10.0 * u, ty, 200.0 * u, self.pal.fg);
+            let fr = RectF::xywh(20.0 * u + w, y0, 160.0 * u, row_h);
             let t = self.find.goto.take().unwrap();
-            self.paint_field(fr, &t, self.focus == Focus::Goto);
+            self.paint_field(fr, &t, self.focus == Focus::Goto, 13);
             self.find.goto = Some(t);
             hits.push((fr, FindButton::GotoField));
-            self.text_at("line or line:column, Enter to go, Esc to close", &ui, fr.r + 12.0, y0 + 5.0, bar.w() - fr.r - 60.0, self.pal.muted);
-            let cb = RectF::xywh(bar.r - 34.0, y0, 26.0, row_h);
+            self.text_at("line or line:column, Enter to go, Esc to close", &ui, fr.r + 12.0 * u, ty, bar.w() - fr.r - 60.0 * u, self.pal.muted);
+            let cb = RectF::xywh(bar.r - 34.0 * u, y0, 26.0 * u, row_h);
             let hover = self.find.hover == Some(FindButton::Close);
             self.paint_button(cb, "", false, hover);
             self.draw_x(cb, self.pal.fg, if hover { self.pal.button_hover } else { self.pal.button_bg });
             hits.push((cb, FindButton::Close));
+            self.paint_bar_focus(&hits);
             self.find.hits = hits;
             return;
         }
         // Toggle replace.
-        let tb = RectF::xywh(6.0, y0, 22.0, row_h);
+        let tb = RectF::xywh(6.0 * u, y0, 22.0 * u, row_h);
         self.paint_button(tb, if self.find.replace { "\u{25BE}" } else { "\u{25B8}" }, false, self.find.hover == Some(FindButton::ToggleReplace));
         hits.push((tb, FindButton::ToggleReplace));
-        let field_w = (bar.w() * 0.35).clamp(160.0, 420.0);
-        let fr = RectF::xywh(34.0, y0, field_w, row_h);
+        let field_w = (bar.w() * 0.35).clamp(160.0 * u, 420.0 * u);
+        let fr = RectF::xywh(34.0 * u, y0, field_w, row_h);
         let t = std::mem::take(&mut self.find.find);
-        self.paint_field(fr, &t, self.focus == Focus::Find);
+        self.paint_field(fr, &t, self.focus == Focus::Find, 11);
         self.find.find = t;
         hits.push((fr, FindButton::FindField));
-        let mut x = fr.r + 8.0;
+        let mut x = fr.r + 8.0 * u;
         let counter = self.match_counter();
         let cc = if self.find.error.is_some() { self.pal.error } else { self.pal.muted };
-        let cw = self.text_at(&counter, &ui, x, y0 + 5.0, 180.0, cc);
-        x += cw.max(70.0) + 8.0;
+        let cw = self.text_at(&counter, &ui, x, ty, 180.0 * u, cc);
+        x += cw.max(70.0 * u) + 8.0 * u;
         for (label, b, on) in [
             ("Aa", FindButton::Case, self.find.case),
             ("W", FindButton::Word, self.find.word),
             (".*", FindButton::Regex, self.find.regex),
             ("All tabs", FindButton::AllTabs, self.find.all_tabs),
         ] {
-            let w = self.text_width(label, &ui) + 14.0;
-            let r = RectF::xywh(x, y0, w.max(28.0), row_h);
+            let w = self.text_width(label, &ui) + 14.0 * u;
+            let r = RectF::xywh(x, y0, w.max(28.0 * u), row_h);
             self.paint_button(r, label, on, self.find.hover == Some(b));
             hits.push((r, b));
-            x = r.r + 4.0;
+            x = r.r + 4.0 * u;
         }
-        x += 6.0;
+        x += 6.0 * u;
         for (label, b) in [("\u{2191}", FindButton::Prev), ("\u{2193}", FindButton::Next)] {
-            let r = RectF::xywh(x, y0, 28.0, row_h);
+            let r = RectF::xywh(x, y0, 28.0 * u, row_h);
             self.paint_button(r, label, false, self.find.hover == Some(b));
             hits.push((r, b));
-            x = r.r + 4.0;
+            x = r.r + 4.0 * u;
         }
-        let cb = RectF::xywh(bar.r - 34.0, y0, 26.0, row_h);
+        let cb = RectF::xywh(bar.r - 34.0 * u, y0, 26.0 * u, row_h);
         let hover = self.find.hover == Some(FindButton::Close);
         self.paint_button(cb, "", false, hover);
         self.draw_x(cb, self.pal.fg, if hover { self.pal.button_hover } else { self.pal.button_bg });
         hits.push((cb, FindButton::Close));
         if self.find.replace {
-            let y1 = y0 + row_h + 6.0;
-            let rr = RectF::xywh(34.0, y1, field_w, row_h);
+            let y1 = y0 + row_h + 6.0 * u;
+            let rr = RectF::xywh(34.0 * u, y1, field_w, row_h);
             let t = std::mem::take(&mut self.find.repl);
-            self.paint_field(rr, &t, self.focus == Focus::Replace);
+            self.paint_field(rr, &t, self.focus == Focus::Replace, 12);
             self.find.repl = t;
             hits.push((rr, FindButton::ReplaceField));
-            let mut x = rr.r + 8.0;
+            let mut x = rr.r + 8.0 * u;
             for (label, b) in [("Replace", FindButton::ReplaceOne), ("Replace All", FindButton::ReplaceAll)] {
-                let w = self.text_width(label, &ui) + 16.0;
+                let w = self.text_width(label, &ui) + 16.0 * u;
                 let r = RectF::xywh(x, y1, w, row_h);
                 self.paint_button(r, label, false, self.find.hover == Some(b));
                 hits.push((r, b));
-                x = r.r + 4.0;
+                x = r.r + 4.0 * u;
             }
         }
+        self.paint_bar_focus(&hits);
         self.find.hits = hits;
+    }
+
+    /// The focus ring of the bar button that has keyboard focus.
+    fn paint_bar_focus(&mut self, hits: &[(RectF, FindButton)]) {
+        let Focus::FindButton(b) = self.focus else { return };
+        if !self.focused {
+            return;
+        }
+        if let Some(&(r, _)) = hits.iter().find(|(_, h)| *h == b) {
+            outline(&mut self.surface, r, 2.0, self.pal.accent);
+        }
     }
 
     pub(super) fn paint_button(&mut self, r: RectF, label: &str, on: bool, hover: bool) {
@@ -968,18 +1071,24 @@ impl App {
             self.pal.button_bg
         };
         self.surface.fill(r, bg);
+        if on {
+            // Pressed is also shown by a bar, not by colour alone.
+            self.surface.fill(RectF::new(r.l + 3.0, r.b - 3.0, r.r - 3.0, r.b - 1.0), self.pal.fg);
+        }
         if !label.is_empty() {
             let ui = self.fonts.ui.clone();
             let w = self.text_width(label, &ui);
-            let fg = if on { self.pal.accent } else { self.pal.fg };
-            self.text_at(label, &ui, r.l + (r.w() - w) / 2.0, r.t + (r.h() - self.fonts.ui_m.line_h) / 2.0, r.w(), fg);
+            self.text_at(label, &ui, r.l + (r.w() - w) / 2.0, r.t + (r.h() - self.fonts.ui_m.line_h) / 2.0, r.w(), self.pal.fg);
         }
     }
 
     /// Paints a single-line input field (text, selection, caret).
-    pub(super) fn paint_field(&mut self, r: RectF, t: &TextInput, focused: bool) {
+    /// Draws a one-line field; `id` is its accessibility node (positions are recorded for it).
+    pub(super) fn paint_field(&mut self, r: RectF, t: &TextInput, focused: bool, id: u32) {
         self.surface.fill(r, if focused { self.pal.accent } else { self.pal.input_border });
-        let inner = RectF::new(r.l + 1.0, r.t + 1.0, r.r - 1.0, r.b - 1.0);
+        // The focused field has a 2 DIP border in the accent colour.
+        let bw = if focused { 2.0 } else { 1.0 };
+        let inner = RectF::new(r.l + bw, r.t + bw, r.r - bw, r.b - bw);
         self.surface.fill(inner, self.pal.input_bg);
         let ui = self.fonts.ui.clone();
         let text = t.text();
@@ -994,12 +1103,25 @@ impl App {
                 for rr in gfx::range_rects(&l, a, b - a) {
                     self.surface.fill(RectF::new(x0 + rr.l, y0 + rr.t, x0 + rr.r, y0 + rr.b), if focused { self.pal.selection } else { self.pal.selection_inactive });
                 }
+                // Selected text in the selection foreground.
+                gfx::set_effect(&self.dw, &l, crate::syntax::Tok::Selected as usize, a, b - a);
             }
         }
         self.surface.draw_layout(&self.dw, &l, x0, y0, self.pal.fg, &self.slots);
+        // Exact character positions, for UI Automation.
+        let mut xs = Vec::with_capacity(text.len() + 1);
+        let mut u = 0u32;
+        xs.push(x0 + gfx::hit_position(&l, 0, false).0);
+        for ch in text.chars().take(2000) {
+            u += ch.len_utf16() as u32;
+            xs.push(x0 + gfx::hit_position(&l, u, false).0);
+        }
+        self.a11y_fields.push((id, RectF::new(inner.l, y0, inner.r, y0 + self.fonts.ui_m.line_h), xs));
         if focused {
             let (cx, _, _) = gfx::hit_position(&l, to_u16(t.ed.primary().head), false);
-            self.surface.fill(RectF::xywh(x0 + cx, y0, 1.5, self.fonts.ui_m.line_h), self.pal.caret);
+            let caret = RectF::xywh(x0 + cx, y0, self.caret_width().max(1.5), self.fonts.ui_m.line_h);
+            self.surface.fill(caret, self.pal.caret);
+            self.field_caret = Some(caret);
         }
         self.surface.pop_clip();
     }
@@ -1051,11 +1173,13 @@ impl App {
             right.push((it.kind, it.text.clone(), x));
         }
         let msg_w = (x - 20.0).max(0.0);
+        self.a11y_status = vec![(RectF::new(r.l, r.t, r.l + 10.0 + msg_w, r.b), StatusKind::Message, items[0].text.clone())];
         let mc = if msg.starts_with("Cannot") || msg.contains("failed") { self.pal.error } else { self.pal.status_fg };
         self.text_at(&items[0].text, &ui, r.l + 10.0, ty, msg_w, mc);
         for (kind, text, x) in right {
             let w = self.text_width(&text, &ui) + 16.0;
             let hr = RectF::new(x, r.t + 1.0, x + w, r.b);
+            self.a11y_status.push((hr, kind, text.clone()));
             let clickable = matches!(kind, StatusKind::Indent | StatusKind::Encoding | StatusKind::LineEnding | StatusKind::Language | StatusKind::Wrap | StatusKind::Position);
             if clickable && self.mouse.hover_status == Some(kind) {
                 self.surface.fill(hr, self.pal.status_hover);
@@ -1122,13 +1246,19 @@ impl App {
         let first = c.scroll.floor() as usize;
         let rows_vis = (body.h() / m.line_h).ceil() as usize + 1;
         let cur_row = c.current.and_then(|i| c.diffs.get(i)).copied();
+        c.shown.clear();
+        c.gutter_w = gw;
         for side in 0..2 {
             let pane = RectF::new(body.l + side as f32 * half, body.t, body.l + (side as f32 + 1.0) * half, body.b);
+            c.panes[side] = pane;
             self.surface.push_clip(pane);
             for k in 0..rows_vis {
                 let ri = first + k;
                 let Some(&row) = c.rows.get(ri) else { break };
                 let y = body.t + (k as f32) * m.line_h - ((c.scroll - first as f64) as f32 * m.line_h);
+                if side == 0 {
+                    c.shown.push((ri, y));
+                }
                 let line = if side == 0 { row.l } else { row.r };
                 let bg = match (row.kind, line) {
                     (HunkKind::Equal, _) => None,
@@ -1251,4 +1381,25 @@ fn draw_long_line(
             }
         }
     }
+}
+
+/// Parts of `l..r` not covered by `other`'s horizontal span.
+fn uncovered(l: f32, r: f32, other: Option<RectF>) -> Vec<(f32, f32)> {
+    let Some(o) = other else { return vec![(l, r)] };
+    let mut v = Vec::new();
+    if o.l > l {
+        v.push((l, o.l.min(r)));
+    }
+    if o.r < r {
+        v.push((o.r.max(l), r));
+    }
+    v.into_iter().filter(|(a, b)| b > a).collect()
+}
+
+/// Draws a rectangle's border of width `w` (focus rings).
+pub(super) fn outline(s: &mut crate::ui::gfx::Surface, r: RectF, w: f32, c: Color) {
+    s.fill(RectF::new(r.l, r.t, r.r, r.t + w), c);
+    s.fill(RectF::new(r.l, r.b - w, r.r, r.b), c);
+    s.fill(RectF::new(r.l, r.t, r.l + w, r.b), c);
+    s.fill(RectF::new(r.r - w, r.t, r.r, r.b), c);
 }
