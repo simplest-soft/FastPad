@@ -183,6 +183,22 @@ fn timers_commands_and_menus() {
     t.with(|a| a.dark = false);
     assert_eq!(send(&t, menu::WM_UAHDRAWMENU, 0, &um as *const _ as isize), 0);
     send(&t, WM_NCACTIVATE, 0, 0);
+    // A theme change repaints the menu bar while the app is busy: it must follow the new theme.
+    t.with(|a| {
+        a.settings.theme = lightpad::config::Theme::Dark;
+        a.apply_theme();
+        assert_eq!(send(&t, menu::WM_UAHDRAWMENU, 0, &um as *const _ as isize), 1);
+        let it = UahDrawMenuItem {
+            dis: DRAWITEMSTRUCT { rcItem: RECT { left: 0, top: 0, right: 40, bottom: 20 }, ..Default::default() },
+            um: UahMenu { hmenu: bar, hdc, flags: 0 },
+            position: 0,
+        };
+        assert_eq!(send(&t, menu::WM_UAHDRAWMENUITEM, 0, &it as *const _ as isize), 1);
+        a.settings.theme = lightpad::config::Theme::Light;
+        a.apply_theme();
+        assert_eq!(send(&t, menu::WM_UAHDRAWMENU, 0, &um as *const _ as isize), 0);
+    });
+    assert_eq!(menu::remembered_colors(), None);
     unsafe {
         ReleaseDC(Some(t.hwnd), hdc);
     }

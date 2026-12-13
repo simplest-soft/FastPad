@@ -119,7 +119,10 @@ visible, so scrolling stays fast.
 ## Settings
 
 Tools > Settings (Ctrl+,) opens `settings.json` as a tab. It is JSON with comments; saving it
-applies the changes immediately. Invalid values are reported and ignored.
+applies the changes immediately. Invalid values are reported and ignored. Unknown settings are
+ignored without a message box: in the editor they get a wavy underline, hovering one shows
+a tooltip saying so, and saving lists them in the status bar. Choosing a theme in the View menu
+saves it to `theme`, so it is kept the next time Lightpad starts.
 
 | Setting | Default | Values |
 |---|---|---|

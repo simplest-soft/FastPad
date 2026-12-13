@@ -361,12 +361,13 @@ fn saving_settings_json_applies_it() {
 }
 
 #[test]
-fn invalid_settings_are_reported() {
+fn invalid_settings_are_ignored() {
     let t = TestApp::with_settings(Some(r#"{ "theme": "purple", "tab_width": 4, "nonsense": 1 }"#));
     let msgs = testkit::messages();
     let all = msgs.join("\n");
     assert!(all.contains("theme"), "{all}");
-    assert!(all.contains("nonsense"), "{all}");
+    // Unknown settings are ignored without a message (the editor underlines them).
+    assert!(!all.contains("nonsense"), "{all}");
     drop(t);
 }
 

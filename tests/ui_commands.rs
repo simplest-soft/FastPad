@@ -195,3 +195,114 @@ fn menu_check_and_enabled_states() {
     t.with(|a| a.doc_mut().line_ending = LineEnding::Cr);
     t.with(|a| assert!(a.menu_checked(Command::EolCr.menu_id())));
 }
+
+#[test]
+fn theme_choice_is_remembered() {
+    let t = TestApp::with_settings(Some("{\n    // My settings.\n    \"font_size\": 12\n}\n"));
+    let path = t.with(|a| a.settings_path.clone());
+    t.exec(Command::ThemeDark);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("// My settings.") && saved.contains("\"font_size\": 12"), "{saved}");
+    assert_eq!(lightpad::config::Settings::load(&path).settings.theme, lightpad::config::Theme::Dark);
+    // The next start is dark.
+    let dir = t.close();
+    let t = TestApp::open_in(dir, &[]);
+    t.with(|a| assert!(a.dark && a.settings.theme == lightpad::config::Theme::Dark));
+    t.exec(Command::ThemeLight);
+    assert_eq!(lightpad::config::Settings::load(&path).settings.theme, lightpad::config::Theme::Light);
+    t.exec(Command::ThemeSystem);
+    assert_eq!(lightpad::config::Settings::load(&path).settings.theme, lightpad::config::Theme::System);
+}
+
+#[test]
+fn unknown_settings_are_ignored_and_underlined_with_a_tooltip() {
+    let t = TestApp::with_settings(Some("{\n    \"nope\": 1,\n    \"theme\": \"light\"\n}\n"));
+    // No error report at start.
+    t.pump();
+    t.with(|a| assert!(a.settings_errors.is_empty(), "{:?}", a.settings_errors));
+    assert!(testkit::messages().is_empty(), "{:?}", testkit::messages());
+    // Other files are not marked, even with the same text.
+    let other = file(&t, "other.json", "{\n    \"nope\": 1\n}\n");
+    t.with(|a| a.open_paths(std::slice::from_ref(&other)));
+    t.render();
+    t.with(|a| assert!(a.settings_marks().is_empty()));
+    t.exec(Command::Settings);
+    t.render();
+    let marks = t.with(|a| a.settings_marks());
+    assert_eq!(marks.len(), 1);
+    assert_eq!((marks[0].0, marks[0].1), (6, 12));
+    assert!(marks[0].2.contains("\"nope\"") && marks[0].2.contains("ignores"), "{}", marks[0].2);
+    // The key's row: find the underline and hover over the key.
+    let (row_t, row_b, l, r, err) = t.with(|a| {
+        let p = &a.view.placed[1];
+        let m = a.fonts.m;
+        (a.geom.text.t + p.y, a.geom.text.t + p.y + p.entry.height(&m), a.geom.text.l, a.geom.text.l + 200.0, a.pal.error)
+    });
+    let underlined = t.with(|a| {
+        a.render();
+        let mut n = 0;
+        for py in ((row_t * a.scale) as i32)..((row_b * a.scale) as i32) {
+            for px in ((l * a.scale) as i32)..((r * a.scale) as i32) {
+                if a.surface.pixel(px, py) == Some(err) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    });
+    assert!(underlined > 10, "underline pixels: {underlined}");
+    let mid = (row_t + row_b) / 2.0;
+    let hit = t.with(|a| {
+        let mut x = l;
+        while x < r {
+            a.on_mouse_move(x, mid);
+            if a.hover_tip.is_some() {
+                return Some(x);
+            }
+            x += 2.0;
+        }
+        None
+    });
+    let x = hit.expect("a tooltip over the key");
+    // Drawn below the mouse, with a border.
+    let rect = t.with(|a| a.hover_tip_rect().unwrap());
+    assert!(rect.t > mid);
+    let border = t.with(|a| a.pal.input_border);
+    assert_eq!(t.pixel(rect.l + 0.5, rect.t + 0.5), Some(border));
+    // Moving off the key (to the value), leaving, typing or clicking hides it.
+    t.with(|a| a.on_mouse_move(r, mid));
+    t.with(|a| assert!(a.hover_tip.is_none()));
+    for hide in 0..4 {
+        t.with(|a| a.on_mouse_move(x, mid));
+        t.with(|a| assert!(a.hover_tip.is_some()));
+        t.with(|a| match hide {
+            0 => a.on_mouse_leave(),
+            1 => {
+                a.on_key_down(0x23, false, false, false);
+            }
+            2 => a.on_wheel(-120, false, false, false, x, mid),
+            _ => a.on_mouse_down(lightpad::app::input::Button::Left, x, mid, false, false, false),
+        });
+        t.with(|a| assert!(a.hover_tip.is_none(), "hide {hide}"));
+        t.with(|a| a.on_mouse_up(lightpad::app::input::Button::Left, x, mid));
+    }
+    // Rows under the tooltip are drawn again once it is gone.
+    t.render();
+    t.assert_frame_matches_full_repaint("tooltip hidden");
+    // Saving says which settings were ignored, without an error dialog.
+    t.set_caret(0);
+    t.key("Ctrl+End");
+    t.type_text(" ");
+    t.key("Ctrl+S");
+    t.pump();
+    assert!(status(&t).contains("Unknown settings ignored: \"nope\""), "{}", status(&t));
+    t.with(|a| assert!(a.settings_errors.is_empty(), "{:?}", a.settings_errors));
+    assert!(testkit::messages().is_empty(), "{:?}", testkit::messages());
+    // Fixing the key removes the underline.
+    t.with(|a| {
+        a.doc_mut().editor.set_selections(vec![lightpad::editor::Selection::new(6, 12)]);
+    });
+    t.type_text("\"tab_width\"");
+    t.render();
+    t.with(|a| assert!(a.settings_marks().is_empty()));
+}

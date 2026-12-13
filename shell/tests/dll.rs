@@ -19,6 +19,15 @@ fn dll_path() -> PathBuf {
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }
+    // Under scripts\coverage.ps1, `-C link-dead-code` keeps an import for every function the
+    // windows crate declares, some of which Windows does not have (SHGlobalCounterIncrement,
+    // CoRevokeDeviceCatalog...): LoadLibrary then fails with 0x8007007F. The DLL is not one of
+    // the coverage objects (the rlib tests measure its code), so build a plain one, in its own
+    // folder so the coverage build is not rebuilt every time.
+    if std::env::var("RUSTFLAGS").is_ok_and(|f| f.contains("link-dead-code")) {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("target"));
+        cmd.env_remove("RUSTFLAGS").env_remove("LLVM_PROFILE_FILE").env("CARGO_TARGET_DIR", target.join("dll-test"));
+    }
     cmd.stderr(std::process::Stdio::inherit());
     let out = cmd.output().expect("run cargo build");
     assert!(out.status.success(), "building the DLL failed");

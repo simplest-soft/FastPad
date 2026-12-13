@@ -10,6 +10,7 @@ pub mod keys;
 pub mod logic;
 pub mod paint;
 pub mod preview;
+pub mod settings_file;
 pub mod textinput;
 pub mod work;
 
@@ -185,6 +186,10 @@ pub struct App {
     pub lcache: paint::LayoutCache,
     /// What each editor row showed in the last GDI frame (rows that did not change are skipped).
     pub row_memo: Option<paint::RowMemo>,
+    /// Unknown keys underlined in settings.json (see `settings_file`).
+    pub settings_marks: settings_file::Marks,
+    /// The tooltip shown while the mouse is over an underlined key: (text, x, y) in DIPs.
+    pub hover_tip: Option<(String, f32, f32)>,
 }
 
 pub fn default_font_size_dip(pt: f32) -> f32 {
@@ -271,6 +276,8 @@ impl App {
             bench: bench::BenchState::default(),
             lcache: paint::LayoutCache::default(),
             row_memo: None,
+            settings_marks: settings_file::Marks::default(),
+            hover_tip: None,
         }
     }
 
@@ -326,12 +333,18 @@ impl App {
         let dark = self.pal.dark;
         self.dark = dark;
         self.slots = self.pal.slots();
+        menu::remember_colors(dark.then(|| self.menu_colors()));
         platform::set_dark_title_bar(self.hwnd, dark);
         menu::set_preferred_app_mode(dark);
         unsafe {
             let _ = DrawMenuBar(self.hwnd);
         }
         self.invalidate();
+    }
+
+    /// Colours of the custom-drawn menu bar in the dark theme.
+    pub fn menu_colors(&self) -> menu::MenuColors {
+        menu::MenuColors { bg: self.pal.chrome_bg, hover: self.pal.button_hover, fg: self.pal.fg, disabled: self.pal.muted }
     }
 
     pub fn rebuild_fonts(&mut self) {
@@ -681,6 +694,12 @@ impl App {
                 self.schedule_checkpoint();
                 if is_settings {
                     let loaded = Settings::load(&self.settings_path);
+                    // Unknown keys are ignored; say so where keyboard users see it too.
+                    let text = self.docs.as_slice()[idx].editor.rope.to_string();
+                    let unknown: Vec<String> = crate::config::unknown_keys(&text).into_iter().map(|k| format!("\"{}\"", k.2)).collect();
+                    if !unknown.is_empty() {
+                        self.set_status(format!("Saved {}. Unknown settings ignored: {}", target.display(), unknown.join(", ")));
+                    }
                     self.settings_errors.extend(loaded.errors);
                     self.apply_settings(loaded.settings);
                     self.report_settings_errors();
@@ -1355,6 +1374,13 @@ impl App {
                     _ => Theme::System,
                 };
                 self.apply_theme();
+                // Remembered for the next start.
+                let name = match self.settings.theme {
+                    Theme::Light => "light",
+                    Theme::Dark => "dark",
+                    Theme::System => "system",
+                };
+                self.save_setting("theme", serde_json::Value::from(name));
             }
             ChooseFont => {
                 if let Some((fam, size)) = platform::choose_font(self.hwnd, &self.settings.font_family, self.settings.font_size) {

@@ -363,6 +363,9 @@ impl App {
         {
             outline(&mut self.surface, r, 2.0, self.pal.accent);
         }
+        if self.hover_tip.is_some() {
+            self.paint_hover_tip();
+        }
         // Direct2D frames include the carets (GDI draws them as an overlay when presenting).
         if self.surface.is_d2d() && self.caret_on {
             let rects = self.caret_rects.clone();
@@ -579,6 +582,8 @@ impl App {
         let wrap_cols = long_cols(wrap, &m);
         let syntax_on = self.settings.syntax_highlighting;
         let mut need_more = false;
+        // Unknown keys of settings.json, underlined.
+        let marks = self.settings_marks();
         {
             let params = LayoutParams { dw: &self.dw, fmt: &self.fonts.editor, metrics: m, wrap_width: wrap, tab_width: self.doc().editor.tab_width };
             let mut hl = if syntax_on { self.hl.get_mut(&id) } else { None };
@@ -683,7 +688,8 @@ impl App {
             } else {
                 Vec::new()
             };
-            hash_of(&(p.line, p.entry.serial, caret_lines.contains(&p.line), active_lines.contains(&p.line), sel_parts, near, match_parts))
+            let mark_parts: Vec<(usize, usize)> = marks.iter().filter(|mk| mk.0 <= le && mk.1 > ls).map(|mk| (mk.0.max(ls) - ls, mk.1.min(le) - ls)).collect();
+            hash_of(&(p.line, p.entry.serial, caret_lines.contains(&p.line), active_lines.contains(&p.line), sel_parts, near, match_parts, mark_parts))
         };
         let sigs: Vec<u64> = placed.iter().enumerate().map(row_sig).collect();
         let text_h = g.text.h();
@@ -876,6 +882,13 @@ impl App {
                 s.draw_layout(&self.dw, l, tx, y, self.pal.fg, &self.slots);
             } else if p.entry.long {
                 draw_long_line(s, &self.dw, &self.fonts.editor, &p.entry, tx, y, scroll_x, g.text.w(), &m, wrap_cols, self.pal.fg, &self.slots);
+            }
+            // Wavy underline under unknown settings.
+            let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
+            for mk in marks.iter().filter(|mk| mk.0 < le && mk.1 > ls) {
+                for rr in editor_view::entry_range_rects(&p.entry, mk.0.max(ls) - ls, mk.1.min(le) - ls, &m, wrap_cols) {
+                    squiggle(s, tx + rr.l, tx + rr.r, y + rr.b - 3.0, self.scale, self.pal.error);
+                }
             }
         }
         s.pop_clip();
@@ -1384,6 +1397,21 @@ fn draw_long_line(
 }
 
 /// Parts of `l..r` not covered by `other`'s horizontal span.
+/// A wavy line from x `l` to `r` around `y` (2 DIPs high), on whole device pixels.
+fn squiggle(s: &mut crate::ui::gfx::Surface, l: f32, r: f32, y: f32, scale: f32, c: Color) {
+    let px = |v: f32| (v * scale).round() / scale;
+    let w = px(1.0).max(1.0 / scale);
+    let step = px(2.0).max(w);
+    let mut x = px(l);
+    let mut up = false;
+    while x < r {
+        let t = if up { px(y) } else { px(y + 1.0) };
+        s.fill(RectF::new(x, t, (x + step).min(r), t + w), c);
+        x += step;
+        up = !up;
+    }
+}
+
 fn uncovered(l: f32, r: f32, other: Option<RectF>) -> Vec<(f32, f32)> {
     let Some(o) = other else { return vec![(l, r)] };
     let mut v = Vec::new();

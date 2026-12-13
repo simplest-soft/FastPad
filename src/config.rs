@@ -141,19 +141,14 @@ impl Settings {
                     RawSettings::default()
                 }
                 Ok(v) => {
-                    if let serde_json::Value::Object(map) = &v {
-                        for k in map.keys() {
-                            if !KNOWN_KEYS.contains(&k.as_str()) {
-                                errors.push(format!("settings.json: unknown setting \"{k}\""));
-                            }
-                        }
-                    } else {
+                    if !v.is_object() {
                         errors.push("settings.json: the file must contain a JSON object".into());
                     }
-                    // Parse field by field so one bad value does not discard the rest.
+                    // Parse field by field so one bad value does not discard the rest. Unknown
+                    // keys are ignored (the editor underlines them, see `unknown_keys`).
                     let mut raw = RawSettings::default();
                     if let serde_json::Value::Object(map) = v {
-                        for (k, val) in map {
+                        for (k, val) in map.into_iter().filter(|(k, _)| KNOWN_KEYS.contains(&k.as_str())) {
                             let mut one = serde_json::Map::new();
                             one.insert(k.clone(), val);
                             match serde_json::from_value::<RawSettings>(serde_json::Value::Object(one)) {
@@ -504,6 +499,54 @@ pub fn set_key(text: &str, key: &str, value: &serde_json::Value) -> String {
     let before = text[..close].trim_end();
     let needs_comma = !before.ends_with('{') && !before.ends_with(',');
     format!("{}{}\n    \"{key}\": {val}\n{}", before, if needs_comma { "," } else { "" }, &text[close..])
+}
+
+/// Top-level keys of a settings file (JSON with comments) that Lightpad does not know, as byte
+/// ranges of the quoted key (quotes included) with the key's name. They are ignored on load.
+pub fn unknown_keys(text: &str) -> Vec<(usize, usize, String)> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i = text[i + 2..].find("*/").map(|e| i + e + 4).unwrap_or(b.len());
+            continue;
+        }
+        if c == b'"' {
+            let st = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            if depth == 1 && text[i..].trim_start().starts_with(':') {
+                let raw = &text[st..i];
+                let name = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string());
+                if !KNOWN_KEYS.contains(&name.as_str()) {
+                    out.push((st, i, name));
+                }
+            }
+            continue;
+        }
+        match c {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// A value as written into settings.json: a non-empty object one entry per line (indented for

@@ -53,6 +53,13 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     })
 }
 
+/// Colours for a dark menu bar, or None when Windows should draw it (light theme). Theme changes
+/// repaint the menu bar synchronously while the app is borrowed: then the colours the theme
+/// change remembered are used, instead of falling back to Windows' light bar.
+fn dark_menu_colors() -> Option<menu::MenuColors> {
+    with_app(|a| a.dark.then(|| a.menu_colors())).unwrap_or_else(menu::remembered_colors)
+}
+
 fn get_x(l: LPARAM) -> i32 {
     (l.0 & 0xFFFF) as i16 as i32
 }
@@ -630,34 +637,20 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         menu::WM_UAHDRAWMENU => {
-            let r = with_app(|a| {
-                if a.dark {
-                    menu::draw_menu_bar(hwnd, lp, a.pal.chrome_bg);
-                    true
-                } else {
-                    false
-                }
-            });
-            if r == Some(true) { Some(LRESULT(1)) } else { None }
+            let c = dark_menu_colors()?;
+            menu::draw_menu_bar(hwnd, lp, c.bg);
+            Some(LRESULT(1))
         }
         menu::WM_UAHDRAWMENUITEM => {
-            let r = with_app(|a| {
-                if a.dark {
-                    menu::draw_menu_item(lp, a.pal.chrome_bg, a.pal.button_hover, a.pal.fg, a.pal.muted);
-                    true
-                } else {
-                    false
-                }
-            });
-            if r == Some(true) { Some(LRESULT(1)) } else { None }
+            let c = dark_menu_colors()?;
+            menu::draw_menu_item(lp, &c);
+            Some(LRESULT(1))
         }
         WM_NCPAINT | WM_NCACTIVATE => {
             let r = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-            with_app(|a| {
-                if a.dark {
-                    menu::draw_menu_underline(hwnd, a.pal.chrome_bg);
-                }
-            });
+            if let Some(c) = dark_menu_colors() {
+                menu::draw_menu_underline(hwnd, c.bg);
+            }
             Some(r)
         }
         WM_SETTINGCHANGE => {

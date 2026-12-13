@@ -172,7 +172,9 @@ fn settings_parse_and_clamp() {
 #[test]
 fn settings_errors_are_reported() {
     let l = Settings::parse(r#"{"theme": "pink", "font_size": "big", "nope": 1, "word_wrap": true}"#);
-    assert_eq!(l.errors.len(), 3, "{:?}", l.errors);
+    // Unknown keys ("nope") are ignored, not reported.
+    assert_eq!(l.errors.len(), 2, "{:?}", l.errors);
+    assert!(l.errors.iter().all(|e| !e.contains("nope")), "{:?}", l.errors);
     assert!(l.settings.word_wrap);
     assert_eq!(l.settings.theme, Theme::System);
     let l = Settings::parse("{ broken");
@@ -360,4 +362,26 @@ fn objects_are_written_one_entry_per_line() {
     assert_eq!(back.settings.shortcuts["file.new"], "Ctrl+Alt+N");
     // Replacing it, and an empty object.
     assert_eq!(set_key(&out, "shortcuts", &json!({})), "{\n    \"theme\": \"dark\",\n    \"shortcuts\": {}\n}\n");
+}
+
+#[test]
+fn unknown_settings_are_found_for_underlining() {
+    use lightpad::config::unknown_keys;
+    let text = "{\n  // \"commented\": 1,\n  \"theme\": \"dark\",\n  \"nope\": {\"inner\": 1},\n  /* \"x\": 2 */\n  \"shortcuts\": {\"also.inner\": \"Ctrl+K\"},\n  \"caf\\u00e9\" : [1, \"str: no\"],\n}\n";
+    let found = unknown_keys(text);
+    let names: Vec<&str> = found.iter().map(|k| k.2.as_str()).collect();
+    assert_eq!(names, vec!["nope", "caf\u{e9}"]);
+    // Byte ranges cover the quoted key.
+    assert_eq!(&text[found[0].0..found[0].1], "\"nope\"");
+    assert_eq!(&text[found[1].0..found[1].1], "\"caf\\u00e9\"");
+    assert!(unknown_keys(&default_settings_text()).is_empty());
+    assert!(unknown_keys("").is_empty());
+    // Unterminated input does not panic.
+    assert!(unknown_keys("{\"open").is_empty());
+    assert!(unknown_keys("{/* never closed").is_empty());
+    // A key that is not valid JSON is still named.
+    assert_eq!(unknown_keys("{\"bad\\q\": 1}")[0].2, "bad\\q");
+    let l = Settings::parse(text);
+    assert!(l.errors.is_empty(), "{:?}", l.errors);
+    assert_eq!(l.settings.theme, Theme::Dark);
 }

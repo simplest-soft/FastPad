@@ -1,8 +1,6 @@
 # Lightpad
 
-An ultra-fast native text editor for Windows: one 3.5 MB executable, written in Rust on raw
-Win32 and DirectWrite. No Electron, no WebView, no GUI framework, no background service, no
-telemetry.
+An ultra-fast native text editor for Windows written in Rust.
 
 - **Starts in about 50 ms** and restores 20 tabs in about the same time; uses about 7 MB of memory.
 - **Never loses work.** Every tab, including unsaved text and closed tabs, comes back exactly as
@@ -11,7 +9,7 @@ telemetry.
 - Tabs, multiple carets, column selection, find/replace with regular expressions (also across
   all tabs), go to line, compare two documents (Ctrl+D), syntax highlighting for 23 languages,
   JSON/XML/YAML formatting, conversion between JSON, YAML, XML, CSV, TSV and TOML, a Markdown
-  preview, light and dark themes, emoji, IME input, every encoding Notepad offers.
+  preview, emoji, IME input, every encoding Notepad offers.
 
 ## Performance
 

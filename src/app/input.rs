@@ -225,6 +225,7 @@ impl App {
     // ------------------------------------------------------------------ mouse
 
     pub fn on_mouse_down(&mut self, b: Button, x: f32, y: f32, ctrl: bool, shift: bool, alt: bool) {
+        self.clear_hover_tip();
         // Click count (double / triple click).
         let count = match self.mouse.last_click {
             Some((t, lx, ly, n)) if b == Button::Left && t.elapsed().as_millis() < unsafe { GetDoubleClickTime() } as u128 && (lx - x).abs() < 4.0 && (ly - y).abs() < 4.0 => {
@@ -573,6 +574,8 @@ impl App {
             self.preview.hover_link = hl;
             self.invalidate();
         }
+        // Tooltip over an unknown key of settings.json.
+        self.update_hover_tip(x, y, area == Area::Text);
         if !self.mouse.tracking {
             self.mouse.tracking = true;
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -584,6 +587,7 @@ impl App {
 
     pub fn on_mouse_leave(&mut self) {
         self.mouse.tracking = false;
+        self.clear_hover_tip();
         let m = &mut self.mouse;
         let had = m.hover_tab.is_some()
             || m.hover_close.is_some()
@@ -739,6 +743,7 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, delta: i32, horizontal: bool, ctrl: bool, shift: bool, x: f32, y: f32) {
+        self.clear_hover_tip();
         if ctrl {
             self.exec(if delta > 0 { Command::ZoomIn } else { Command::ZoomOut });
             return;
@@ -978,6 +983,7 @@ impl App {
         if matches!(VIRTUAL_KEY(vk), VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN) {
             return false;
         }
+        self.clear_hover_tip();
         self.reset_blink();
         if self.keys.is_some() {
             return self.keys_key(vk, ctrl, shift, alt);

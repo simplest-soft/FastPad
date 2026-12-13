@@ -285,6 +285,30 @@ struct UahDrawMenuItem {
     position: i32,
 }
 
+/// Colours of the custom-drawn (dark) menu bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuColors {
+    pub bg: Color,
+    pub hover: Color,
+    pub fg: Color,
+    pub disabled: Color,
+}
+
+thread_local! {
+    static DARK_MENU: std::cell::Cell<Option<MenuColors>> = const { std::cell::Cell::new(None) };
+}
+
+/// Remembers the menu bar colours (None: Windows draws a light bar), for menu bar paints that
+/// arrive while the app state is busy, such as the synchronous repaint of a theme change.
+pub fn remember_colors(c: Option<MenuColors>) {
+    DARK_MENU.with(|m| m.set(c));
+}
+
+/// The colours given to [`remember_colors`] last on this thread.
+pub fn remembered_colors() -> Option<MenuColors> {
+    DARK_MENU.with(|m| m.get())
+}
+
 /// Enables dark popup menus through uxtheme's (undocumented) SetPreferredAppMode.
 pub fn set_preferred_app_mode(dark: bool) {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -328,7 +352,8 @@ pub fn draw_menu_bar(hwnd: HWND, lparam: LPARAM, bg: Color) {
 }
 
 /// Paints one menu bar item (WM_UAHDRAWMENUITEM).
-pub fn draw_menu_item(lparam: LPARAM, bg: Color, hover: Color, fg: Color, disabled: Color) {
+pub fn draw_menu_item(lparam: LPARAM, c: &MenuColors) {
+    let MenuColors { bg, hover, fg, disabled } = *c;
     use windows::Win32::UI::Controls::*;
     let it = unsafe { &*(lparam.0 as *const UahDrawMenuItem) };
     let mut buf = [0u16; 256];
