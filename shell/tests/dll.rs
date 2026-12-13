@@ -9,19 +9,25 @@ use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
 fn dll_path() -> PathBuf {
-    // Integration tests run from target\<profile>\build\...: use the manifest folder instead.
+    // `cargo test` builds the rlib only; build the cdylib with the same profile and let cargo say
+    // where it put it. Never guess `<root>\target\<profile>`: CARGO_TARGET_DIR may point elsewhere
+    // (scripts\coverage.ps1 uses target\coverage, and the child cargo inherits it). Building every
+    // time (a no-op when up to date) also means the test never loads a stale DLL.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    let dll = root.join("target").join(profile).join("lightpad_shell.dll");
-    if !dll.exists() {
-        // `cargo test` builds the rlib only; build the cdylib once.
-        let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.current_dir(&root).args(["build", "-p", "lightpad_shell"]);
-        if profile == "release" {
-            cmd.arg("--release");
-        }
-        assert!(cmd.status().expect("run cargo build").success(), "building the DLL failed");
+    let mut cmd = std::process::Command::new(env!("CARGO"));
+    cmd.current_dir(&root).args(["build", "-p", "lightpad_shell", "--message-format=json"]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
     }
+    cmd.stderr(std::process::Stdio::inherit());
+    let out = cmd.output().expect("run cargo build");
+    assert!(out.status.success(), "building the DLL failed");
+    // A compiler-artifact message lists the output files as JSON strings (backslashes doubled).
+    let json = String::from_utf8_lossy(&out.stdout);
+    let end = json.rfind("lightpad_shell.dll\"").expect("cargo reported no lightpad_shell.dll") + "lightpad_shell.dll".len();
+    let start = json[..end].rfind('"').unwrap() + 1;
+    let dll = PathBuf::from(json[start..end].replace(r"\\", r"\"));
+    assert!(dll.exists(), "{} was not built", dll.display());
     dll
 }
 
