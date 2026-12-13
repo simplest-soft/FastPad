@@ -47,14 +47,14 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\package.ps1
 
 ## Privacy
 
-Lightpad is 100% offline and makes no network connections.
+Lightpad is 100% offline and makes no network connections. It collects no data; your
+settings, session and recovery data stay on your computer.  
+See the [privacy policy](PRIVACY.md).
 
 ## License
 
 Copyright (c) 2026 Simplest Soft.
 
 Lightpad is free software: you can redistribute it and/or modify it under the terms of the GNU
-Affero General Public License, version 3, as published by the Free Software Foundation
-(`AGPL-3.0-only`). It is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
-PURPOSE. See [LICENSE](LICENSE) for the full text.
+Affero General Public License, version 3.  
+See [LICENSE](LICENSE) for the full text.
