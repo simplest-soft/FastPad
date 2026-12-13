@@ -1,0 +1,159 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  Lightpad MSI (WiX v3, built by scripts\package.ps1 through cargo-wix).
+
+  - One package for both "just for me" (no UAC, %LOCALAPPDATA%\Programs) and "everyone"
+    (Program Files, needs admin): ALLUSERS=2 + MSIINSTALLPERUSER=1, WixUI_Advanced scope dialog.
+  - Upgrades replace the previous version, including rebuilds of the same version.
+  - Per-user installs on another drive: DISABLEROLLBACK avoids most "could not set file
+    security" errors (see docs\DEVELOPMENT.md).
+  - Never change the UpgradeCode.
+-->
+<?if $(sys.BUILDARCH) != x64 ?>
+<?error Lightpad is built for x64 only ?>
+<?endif ?>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product
+      Id='*'
+      Name='Lightpad'
+      UpgradeCode='AE67D1D5-55B5-4E6F-AD39-ACDB8382D3FD'
+      Manufacturer='Simplest Soft'
+      Language='1033'
+      Codepage='1252'
+      Version='$(var.Version)'>
+
+    <Package Id='*'
+        Keywords='Installer'
+        Description='Lightpad - an ultra-fast native text editor'
+        Manufacturer='Simplest Soft'
+        InstallerVersion='500'
+        Languages='1033'
+        Compressed='yes'
+        InstallPrivileges='limited'
+        SummaryCodepage='1252'
+        Platform='x64'/>
+
+    <!-- Rebuilds of the same version replace the installed one; old files are removed first,
+         so an exe with an unchanged version resource is still updated. -->
+    <MajorUpgrade
+        AllowSameVersionUpgrades='yes'
+        Schedule='afterInstallInitialize'
+        DowngradeErrorMessage='A newer version of [ProductName] is already installed.'/>
+
+    <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+    <Property Id='DiskPrompt' Value='Lightpad Installation'/>
+
+    <!-- Dual-purpose package: per-user by default, "everyone" from the scope dialog. -->
+    <Property Id='ALLUSERS' Value='2'/>
+    <Property Id='MSIINSTALLPERUSER' Value='1'/>
+    <Property Id='WixAppFolder' Value='WixPerUserFolder'/>
+    <Property Id='ApplicationFolderName' Value='Lightpad'/>
+    <WixVariable Id='WixUISupportPerUser' Value='1'/>
+    <WixVariable Id='WixUISupportPerMachine' Value='1'/>
+
+    <!-- Remember where it was installed, for upgrades. -->
+    <Property Id='PREVIOUSFOLDER'>
+      <RegistrySearch Id='PrevFolderUser' Root='HKCU' Key='Software\Lightpad\Installer' Name='InstallFolder' Type='raw'/>
+    </Property>
+    <Property Id='PREVIOUSFOLDERMACHINE'>
+      <RegistrySearch Id='PrevFolderMachine' Root='HKLM' Key='Software\Lightpad\Installer' Name='InstallFolder' Type='raw'/>
+    </Property>
+    <!-- An all-users copy exists: preselect "everyone" so the upgrade replaces it. -->
+    <SetProperty Id='WixAppFolder' Value='WixPerMachineFolder' Before='CostInitialize' Sequence='ui'>PREVIOUSFOLDERMACHINE AND NOT PREVIOUSFOLDER</SetProperty>
+    <!-- WixUI_Advanced copies WixPerUserFolder / WixPerMachineFolder into APPLICATIONFOLDER (in
+         the scope dialog, and in WixSetPerUserFolder / WixSetPerMachineFolder for silent
+         installs). Override its defaults (%LOCALAPPDATA%\Apps and the 32-bit Program Files)
+         with %LOCALAPPDATA%\Programs, the 64-bit Program Files, or the remembered folders.
+         Chained with Before so they run after WixUI's own defaults. -->
+    <SetProperty Id='WixPerUserFolder' Action='SetUserFolderDefault' Value='[LocalAppDataFolder]Programs\[ApplicationFolderName]' Before='SetUserFolderPrevious' Sequence='both'>NOT PREVIOUSFOLDER</SetProperty>
+    <SetProperty Id='WixPerUserFolder' Action='SetUserFolderPrevious' Value='[PREVIOUSFOLDER]' Before='SetMachineFolderDefault' Sequence='both'>PREVIOUSFOLDER</SetProperty>
+    <SetProperty Id='WixPerMachineFolder' Action='SetMachineFolderDefault' Value='[ProgramFiles64Folder][ApplicationFolderName]' Before='SetMachineFolderPrevious' Sequence='both'>NOT PREVIOUSFOLDERMACHINE</SetProperty>
+    <SetProperty Id='WixPerMachineFolder' Action='SetMachineFolderPrevious' Value='[PREVIOUSFOLDERMACHINE]' Before='WixSetPerUserFolder' Sequence='both'>PREVIOUSFOLDERMACHINE</SetProperty>
+
+    <!-- A standard user cannot secure X:\Config.Msi on another drive: skip rollback there. -->
+    <SetProperty Id='DISABLEROLLBACK' Value='1' After='CostFinalize' Sequence='execute'>NOT Privileged AND NOT (APPLICATIONFOLDER ~&lt;&lt; WindowsVolume)</SetProperty>
+
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder' Name='PFiles'>
+        <Directory Id='APPLICATIONFOLDER' Name='Lightpad'>
+          <Component Id='MainExecutable' Guid='436AA446-676B-4E7A-96EF-D61792AB19ED' Win64='yes'>
+            <File Id='lightpadEXE' Name='lightpad.exe' DiskId='1' Source='$(var.CargoTargetBinDir)\lightpad.exe' KeyPath='yes'/>
+            <RegistryValue Root='HKMU' Key='Software\Lightpad\Installer' Name='InstallFolder' Type='string' Value='[APPLICATIONFOLDER]'/>
+            <!-- "Open with" support: App Paths and the Applications key. -->
+            <RegistryValue Root='HKMU' Key='Software\Microsoft\Windows\CurrentVersion\App Paths\lightpad.exe' Type='string' Value='[APPLICATIONFOLDER]lightpad.exe'/>
+            <RegistryValue Root='HKMU' Key='Software\Classes\Applications\lightpad.exe\shell\open\command' Type='string' Value='"[APPLICATIONFOLDER]lightpad.exe" "%1"'/>
+            <RegistryValue Root='HKMU' Key='Software\Classes\Applications\lightpad.exe' Name='FriendlyAppName' Type='string' Value='Lightpad'/>
+          </Component>
+          <Component Id='License' Guid='4090C669-B08A-4DF4-8A91-33B9878A3E00' Win64='yes'>
+            <File Id='LicenseFile' Name='LICENSE.txt' DiskId='1' Source='LICENSE' KeyPath='yes'/>
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id='ProgramMenuFolder'>
+        <Component Id='StartMenuShortcut' Guid='40E52835-A36B-4E56-9FAA-D09AF5880147' Win64='yes'>
+          <Shortcut Id='StartMenuLightpad' Name='Lightpad' Description='Text editor' Target='[APPLICATIONFOLDER]lightpad.exe' WorkingDirectory='APPLICATIONFOLDER'/>
+          <RegistryValue Root='HKMU' Key='Software\Lightpad\Installer' Name='StartMenuShortcut' Type='integer' Value='1' KeyPath='yes'/>
+        </Component>
+      </Directory>
+
+      <!-- The user's desktop for a per-user install, the public desktop for everyone. Removed
+           with the product. -->
+      <Directory Id='DesktopFolder'>
+        <Component Id='DesktopShortcut' Guid='43B82721-AE73-41D7-B045-D546E76787BE' Win64='yes'>
+          <Shortcut Id='DesktopLightpad' Name='Lightpad' Description='Text editor' Target='[APPLICATIONFOLDER]lightpad.exe' WorkingDirectory='APPLICATIONFOLDER'/>
+          <RegistryValue Root='HKMU' Key='Software\Lightpad\Installer' Name='DesktopShortcut' Type='integer' Value='1' KeyPath='yes'/>
+        </Component>
+      </Directory>
+    </Directory>
+
+    <!-- "Edit with Lightpad" in Explorer (classic menu; on Windows 11 under "Show more options").
+         The MSIX package uses the IExplorerCommand extension instead. -->
+    <DirectoryRef Id='TARGETDIR'>
+      <Component Id='ExplorerMenu' Guid='B96D83B0-F8BB-4538-8D2D-29FB7F215E1E' Win64='yes'>
+        <RegistryValue Root='HKMU' Key='Software\Classes\*\shell\Lightpad' Type='string' Value='Edit with Lightpad' KeyPath='yes'/>
+        <RegistryValue Root='HKMU' Key='Software\Classes\*\shell\Lightpad' Name='Icon' Type='string' Value='"[APPLICATIONFOLDER]lightpad.exe",0'/>
+        <RegistryValue Root='HKMU' Key='Software\Classes\*\shell\Lightpad\command' Type='string' Value='"[APPLICATIONFOLDER]lightpad.exe" "%1"'/>
+      </Component>
+
+      <!-- PATH: system PATH for everyone, user PATH for a per-user install. Runtime ALLUSERS is
+           cleared for per-user installs, so test both forms. -->
+      <Component Id='PathUser' Guid='42DAA915-1A4A-414D-890E-CA2D95B80B38' Win64='yes'>
+        <Condition>ALLUSERS="" OR (ALLUSERS=2 AND MSIINSTALLPERUSER=1)</Condition>
+        <Environment Id='PATHUSER' Name='PATH' Value='[APPLICATIONFOLDER]' Permanent='no' Part='last' Action='set' System='no'/>
+        <RegistryValue Root='HKCU' Key='Software\Lightpad\Installer' Name='PathUser' Type='integer' Value='1' KeyPath='yes'/>
+      </Component>
+      <Component Id='PathSystem' Guid='AADCEA23-5116-48D3-8C8A-1FBEF059F846' Win64='yes'>
+        <Condition>NOT (ALLUSERS="" OR (ALLUSERS=2 AND MSIINSTALLPERUSER=1))</Condition>
+        <Environment Id='PATHSYSTEM' Name='PATH' Value='[APPLICATIONFOLDER]' Permanent='no' Part='last' Action='set' System='yes'/>
+        <RegistryValue Root='HKLM' Key='Software\Lightpad\Installer' Name='PathSystem' Type='integer' Value='1' KeyPath='yes'/>
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id='Binaries' Title='Lightpad' Description='The editor.' Level='1' ConfigurableDirectory='APPLICATIONFOLDER' AllowAdvertise='no' Display='expand' Absent='disallow'>
+      <ComponentRef Id='MainExecutable'/>
+      <ComponentRef Id='License'/>
+      <ComponentRef Id='StartMenuShortcut'/>
+      <Feature Id='DesktopShortcutFeature' Title='Desktop shortcut' Description='Adds a Lightpad shortcut to the desktop.' Level='1' AllowAdvertise='no'>
+        <ComponentRef Id='DesktopShortcut'/>
+      </Feature>
+      <Feature Id='ExplorerMenuFeature' Title='"Edit with Lightpad" in Explorer' Description='Adds "Edit with Lightpad" to the context menu of files.' Level='1' AllowAdvertise='no'>
+        <ComponentRef Id='ExplorerMenu'/>
+      </Feature>
+      <Feature Id='Environment' Title='Add to PATH' Description='Lets you start lightpad from a command prompt.' Level='1' AllowAdvertise='no'>
+        <ComponentRef Id='PathUser'/>
+        <ComponentRef Id='PathSystem'/>
+      </Feature>
+    </Feature>
+
+    <Icon Id='ProductICO' SourceFile='$(var.CargoTargetBinDir)\lightpad.exe'/>
+    <Property Id='ARPPRODUCTICON' Value='ProductICO'/>
+    <Property Id='ARPNOREPAIR' Value='1'/>
+
+    <UI>
+      <UIRef Id='WixUI_Advanced'/>
+      <UIRef Id='WixUI_ErrorProgressText'/>
+    </UI>
+    <WixVariable Id='WixUILicenseRtf' Value='wix\License.rtf'/>
+  </Product>
+</Wix>

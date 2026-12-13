@@ -1,0 +1,8 @@
+{
+  "open_100mb": { "median_ms": 50.196, "target_ms": 80 },
+  "save_100mb": { "median_ms": 82.163, "target_ms": 110 },
+  "regex_find_all_100mb": { "median_ms": 110.195, "target_ms": 150 },
+  "diff_200k_lines": { "median_ms": 49.759, "target_ms": 40 },
+  "checkpoint_journal": { "median_ms": 0.002, "target_ms": 1 },
+  "checkpoint_snapshot_1mb": { "median_ms": 7.036, "target_ms": 5 }
+}

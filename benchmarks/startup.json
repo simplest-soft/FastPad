@@ -1,0 +1,31 @@
+﻿{
+    "machine":  {
+                    "os":  "Microsoft Windows NT 10.0.26200.0",
+                    "cpu":  "12th Gen Intel(R) Core(TM) i7-12700F"
+                },
+    "date":  "2026-12-03",
+    "exe_bytes":  3494400,
+    "empty":  {
+                  "runs":  10,
+                  "tabs":  1,
+                  "process_init_ms":  9.14,
+                  "first_visible_ms":  52.08,
+                  "first_interactive_ms":  52.33,
+                  "session_restored_ms":  52.33,
+                  "private_mb":  6.68
+              },
+    "restore_20":  {
+                       "runs":  10,
+                       "tabs":  20,
+                       "process_init_ms":  8.71,
+                       "first_visible_ms":  46.69,
+                       "first_interactive_ms":  47.19,
+                       "session_restored_ms":  47.19,
+                       "private_mb":  7.21
+                   },
+    "targets":  {
+                    "warm_visible_ms":  150,
+                    "restore_20_ms":  60,
+                    "private_mb":  8
+                }
+}

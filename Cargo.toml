@@ -1,0 +1,137 @@
+[workspace]
+members = [".", "shell"]
+resolver = "3"
+
+[package]
+name = "lightpad"
+version = "1.0.0"
+edition = "2024"
+description = "Lightpad - an ultra-fast native Windows text editor"
+license = "AGPL-3.0-only"
+authors = ["Simplest Soft"]
+build = "build.rs"
+autobins = false
+
+[lib]
+name = "lightpad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lightpad"
+path = "src/main.rs"
+
+[features]
+default = []
+# Test-only seams (prompt queue, TestApp driver). Never enabled in release builds.
+testkit = []
+
+[dependencies]
+ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-core = "0.62"
+windows-numerics = "0.3"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_IO",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+
+[profile.bench]
+inherits = "release"
+strip = false
+
+[[bench]]
+name = "core"
+harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)'] }
+
+# Clippy 1.100 reports `thread_local!` initializers that are already `const { .. }` as not
+# const (a false positive). Remove once a fixed clippy is in use.
+[lints.clippy]
+missing_const_for_thread_local = "allow"
+
+[[test]]
+name = "ui_editing"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_session"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_features"
+required-features = ["testkit"]
+
+
+[[test]]
+name = "ui_window"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_commands"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_mouse"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_find"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_more"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_files"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_keys"
+required-features = ["testkit"]

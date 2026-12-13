@@ -1,0 +1,7 @@
+/target
+/dist
+.signing/
+*.pfx
+*.log
+.tools/
+/benchmarks/*.tmp

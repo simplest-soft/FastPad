@@ -1,0 +1,205 @@
+# Lightpad CI on GitHub's Windows runners. No administrator rights are used and no secrets are
+# stored here. Signed packages come from a manual run (Actions > CI > Run workflow, "signed")
+# that reads its certificate from the secrets of the "signing" environment
+# (see docs/DEVELOPMENT.md).
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      signed:
+        description: Also build signed packages (needs the "signing" environment secrets)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # Windows PowerShell 5.1, like the users' machines. Scripts run with RemoteSigned, never Bypass.
+    shell: powershell
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - &cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+            .tools
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
+      - &toolchain
+        name: Toolchain
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\setup-toolchain.ps1
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Size
+        run: '"lightpad.exe: {0} bytes" -f (Get-Item target\release\lightpad.exe).Length'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: |
+            target/release/lightpad.exe
+            target/release/lightpad_shell.dll
+          retention-days: 7
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: Tests
+        run: cargo test --release
+      - name: Shell extension tests
+        run: cargo test --release -p lightpad_shell
+
+  test-testkit:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: UI tests
+        run: cargo test --release --features testkit -- --test-threads=1
+
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features lightpad/testkit -- -D warnings
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Shortcuts doc
+        run: cargo run --release --example shortcuts_doc -- --check
+
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: End-to-end
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\e2e.ps1
+
+  coverage:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: Coverage tools
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\setup-coverage.ps1
+      - name: Coverage gates
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\coverage.ps1
+      - name: Summary
+        if: always()
+        run: |
+          if (Test-Path target\coverage\summary.txt) {
+            '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            Get-Content target\coverage\summary.txt | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: |
+            target/coverage/summary.txt
+            target/coverage/summary.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  package:
+    needs: [build, test, test-testkit, lint, e2e, coverage]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: Package
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\package.ps1 -Msix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.msix
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+  # Signed packages: manual runs only. Create an environment named "signing" (Settings >
+  # Environments, with required reviewers and the protected branches/tags allowed) holding the
+  # secrets SIGNING_PFX_BASE64 (the .pfx file, base64) and LIGHTPAD_PFX_PASSWORD.
+  package-signed:
+    if: github.event_name == 'workflow_dispatch' && inputs.signed
+    needs: [build, test, test-testkit, lint, e2e, coverage]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: signing
+    steps:
+      - uses: actions/checkout@v4
+      - *cache
+      - *toolchain
+      - name: Signed packages
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          LIGHTPAD_PFX_PASSWORD: ${{ secrets.LIGHTPAD_PFX_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_PFX_BASE64 -or -not $env:LIGHTPAD_PFX_PASSWORD) {
+            throw 'The "signing" environment needs the secrets SIGNING_PFX_BASE64 and LIGHTPAD_PFX_PASSWORD.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'lightpad-signing.pfx'
+          $cert = $null
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $pw = ConvertTo-SecureString $env:LIGHTPAD_PFX_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+            powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\package.ps1 -Msix -Sign -Thumbprint $cert.Thumbprint -Timestamp
+            if ($LASTEXITCODE -ne 0) { throw 'signed packaging failed' }
+          } finally {
+            Remove-Item -Force $pfx -ErrorAction SilentlyContinue
+            if ($cert) { Remove-Item -Force "Cert:\CurrentUser\My\$($cert.Thumbprint)" -ErrorAction SilentlyContinue }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-signed
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.msix
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+          retention-days: 90

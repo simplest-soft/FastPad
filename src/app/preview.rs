@@ -1,0 +1,404 @@
+//! Markdown preview pane: lays out parsed blocks with DirectWrite and paints them.
+
+use super::App;
+use crate::markdown::{self, Align, Block, Node, Run};
+use crate::syntax::{Lang, Tok};
+use crate::ui::gfx::{self, Color, Dw, RectF};
+use crate::ui::theme::{Palette, SLOT_FG, SLOT_LINK, SLOT_MUTED};
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::core::HSTRING;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    CodeBg,
+    QuoteBar,
+    Border,
+    HeaderBg,
+}
+
+pub enum PItem {
+    Text { x: f32, y: f32, layout: IDWriteTextLayout, default: Color },
+    Fill { r: RectF, fill: Fill },
+}
+
+pub struct PFonts {
+    body: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
+    heads: Vec<IDWriteTextFormat>,
+    bullet: IDWriteTextFormat,
+}
+
+#[derive(Default)]
+pub struct PreviewState {
+    pub valid: bool,
+    pub doc: u64,
+    pub version: u64,
+    pub width: f32,
+    pub font_gen: u64,
+    pub items: Vec<PItem>,
+    pub height: f32,
+    pub scroll: f32,
+    pub links: Vec<(RectF, String)>,
+    pub hover_link: Option<usize>,
+    /// (source line, y) of top-level blocks, for scroll sync.
+    pub anchors: Vec<(usize, f32)>,
+    fonts: Option<PFonts>,
+}
+
+impl PreviewState {
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Frees layouts (when the pane is hidden).
+    pub fn release(&mut self) {
+        self.items.clear();
+        self.links.clear();
+        self.anchors.clear();
+        self.fonts = None;
+        self.valid = false;
+    }
+
+    /// Preview y for an editor source line (interpolated between block anchors).
+    pub fn y_for_line(&self, line: f64) -> f32 {
+        let mut prev = (0usize, 0f32);
+        for &(l, y) in &self.anchors {
+            if l as f64 > line {
+                let span = (l - prev.0).max(1) as f64;
+                let t = ((line - prev.0 as f64) / span).clamp(0.0, 1.0) as f32;
+                return prev.1 + (y - prev.1) * t;
+            }
+            prev = (l, y);
+        }
+        prev.1
+    }
+}
+
+const PAD: f32 = 20.0;
+const BODY: f32 = 14.5;
+
+struct Builder<'a> {
+    dw: &'a Dw,
+    f: &'a PFonts,
+    items: Vec<PItem>,
+    links: Vec<(RectF, String)>,
+    pal: &'a Palette,
+    mono_family: String,
+}
+
+impl App {
+    pub fn preview_visible(&self) -> bool {
+        self.compare.is_none() && !self.docs.is_empty() && self.doc().preview && self.current_lang() == Lang::Markdown
+    }
+
+    pub fn toggle_preview(&mut self) {
+        let lang = self.current_lang();
+        let d = self.doc_mut();
+        if !d.preview && lang != Lang::Markdown {
+            self.set_status("The preview is available for Markdown documents.");
+            return;
+        }
+        d.preview = !d.preview;
+        if !d.preview {
+            self.preview.release();
+        }
+        self.preview.invalidate();
+        self.schedule_checkpoint();
+        self.invalidate();
+    }
+
+    /// Rebuilds the preview layout if the document, width or fonts changed.
+    pub fn update_preview(&mut self, width: f32) {
+        let d = self.doc();
+        let (id, ver) = (d.id, d.editor.version);
+        let p = &self.preview;
+        if p.valid && p.doc == id && p.version == ver && (p.width - width).abs() < 0.5 && p.font_gen == self.font_gen {
+            return;
+        }
+        if self.preview.fonts.is_none() || self.preview.font_gen != self.font_gen {
+            self.preview.fonts = Some(make_fonts(&self.dw, &self.settings.font_family, self.zoom));
+        }
+        let nodes = markdown::parse(&self.doc().editor.text());
+        let fonts = self.preview.fonts.take().unwrap();
+        let mut b = Builder { dw: &self.dw, f: &fonts, items: Vec::new(), links: Vec::new(), pal: &self.pal, mono_family: self.settings.font_family.clone() };
+        let inner = (width - 2.0 * PAD).max(40.0);
+        let mut y = PAD;
+        let mut anchors = Vec::new();
+        for n in &nodes {
+            anchors.push((n.line, y));
+            y = b.node(n, PAD, y, inner, 0);
+        }
+        let (items, links) = (b.items, b.links);
+        let p = &mut self.preview;
+        p.fonts = Some(fonts);
+        p.items = items;
+        p.links = links;
+        p.anchors = anchors;
+        p.height = y + PAD;
+        p.valid = true;
+        p.doc = id;
+        p.version = ver;
+        p.width = width;
+        p.font_gen = self.font_gen;
+        p.hover_link = None;
+    }
+
+    pub fn paint_preview(&mut self, area: RectF) {
+        self.update_preview(area.w());
+        let max = (self.preview.height - area.h()).max(0.0);
+        self.preview.scroll = self.preview.scroll.clamp(0.0, max);
+        let s = &mut self.surface;
+        s.fill(area, self.pal.bg);
+        s.push_clip(area);
+        let off_y = area.t - self.preview.scroll;
+        for it in &self.preview.items {
+            match it {
+                PItem::Fill { r, fill } => {
+                    if r.b + off_y < area.t || r.t + off_y > area.b {
+                        continue;
+                    }
+                    let c = match fill {
+                        Fill::CodeBg => self.pal.code_bg,
+                        Fill::QuoteBar => self.pal.quote_bar,
+                        Fill::Border => self.pal.border,
+                        Fill::HeaderBg => self.pal.code_bg,
+                    };
+                    s.fill(RectF::new(r.l + area.l, r.t + off_y, r.r + area.l, r.b + off_y), c);
+                }
+                PItem::Text { x, y, layout, default } => {
+                    let m = gfx::layout_metrics(layout);
+                    if y + m.height + off_y < area.t || y + off_y > area.b {
+                        continue;
+                    }
+                    s.draw_layout(&self.dw, layout, area.l + x, y + off_y, *default, &self.slots);
+                }
+            }
+        }
+        if let Some(i) = self.preview.hover_link
+            && let Some((r, _)) = self.preview.links.get(i)
+        {
+            s.fill(RectF::new(area.l + r.l, r.b + off_y - 1.0, area.l + r.r, r.b + off_y), self.pal.link);
+        }
+        s.pop_clip();
+    }
+
+    /// Link under a point in the preview pane (pane-relative coordinates).
+    pub fn preview_link_at(&self, x: f32, y: f32) -> Option<usize> {
+        let y = y + self.preview.scroll;
+        self.preview.links.iter().position(|(r, _)| r.contains(x, y))
+    }
+
+    /// Keeps the preview roughly in step with the editor.
+    pub fn sync_preview_scroll(&mut self) {
+        if !self.preview_visible() || !self.preview.valid {
+            return;
+        }
+        let line = self.doc().view.scroll_line;
+        self.preview.scroll = (self.preview.y_for_line(line) - PAD).max(0.0);
+    }
+}
+
+fn make_fonts(dw: &Dw, mono: &str, zoom: f32) -> PFonts {
+    let z = 1.0 + zoom / 11.0;
+    let f = |fam: &str, size: f32, bold: bool| {
+        let fmt = dw.text_format(fam, "Segoe UI", size * z, bold, false).expect("format");
+        unsafe {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        fmt
+    };
+    PFonts {
+        body: f("Segoe UI", BODY, false),
+        mono: f(mono, BODY - 1.5, false),
+        heads: [28.0, 23.0, 19.0, 16.5, BODY, 13.0].iter().map(|&s| f("Segoe UI", s, true)).collect(),
+        bullet: f("Segoe UI", BODY, false),
+    }
+}
+
+impl Builder<'_> {
+    /// Lays out runs; returns the layout and its height.
+    fn runs(&mut self, runs: &[Run], fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, default: Color) -> f32 {
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let Ok(l) = self.dw.layout_str(&text, fmt, w, 100_000.0) else { return 0.0 };
+        let mono = HSTRING::from(self.mono_family.as_str());
+        let mut pos = 0u32;
+        let mut link_ranges = Vec::new();
+        for r in runs {
+            let len = r.text.encode_utf16().count() as u32;
+            let range = DWRITE_TEXT_RANGE { startPosition: pos, length: len };
+            unsafe {
+                if r.bold {
+                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                }
+                if r.italic {
+                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                }
+                if r.strike {
+                    let _ = l.SetStrikethrough(true, range);
+                }
+                if r.code {
+                    let _ = l.SetFontFamilyName(&mono, range);
+                    gfx::set_effect(self.dw, &l, Tok::Code as usize, pos, len);
+                }
+                if let Some(u) = &r.link {
+                    let _ = l.SetUnderline(true, range);
+                    gfx::set_effect(self.dw, &l, SLOT_LINK, pos, len);
+                    link_ranges.push((pos, len, u.clone()));
+                }
+            }
+            pos += len;
+        }
+        for (p, n, u) in link_ranges {
+            for rr in gfx::range_rects(&l, p, n) {
+                self.links.push((RectF::new(rr.l + x, rr.t + y, rr.r + x, rr.b + y), u.clone()));
+            }
+        }
+        let h = gfx::layout_metrics(&l).height;
+        self.items.push(PItem::Text { x, y, layout: l, default });
+        h
+    }
+
+    fn plain(&mut self, text: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, slot: usize) -> f32 {
+        let Ok(l) = self.dw.layout_str(text, fmt, w, 100_000.0) else { return 0.0 };
+        let n = text.encode_utf16().count() as u32;
+        gfx::set_effect(self.dw, &l, slot, 0, n);
+        let h = gfx::layout_metrics(&l).height;
+        self.items.push(PItem::Text { x, y, layout: l, default: self.pal.fg });
+        h
+    }
+
+    /// Lays out a node at (x, y) with width w; returns the y after it.
+    fn node(&mut self, n: &Node, x: f32, y: f32, w: f32, depth: usize) -> f32 {
+        let fg = self.pal.fg;
+        let gap = 10.0;
+        match &n.block {
+            Block::Heading(level, runs) => {
+                let fmt = self.f.heads[(*level as usize).clamp(1, 6) - 1].clone();
+                let top = y + if *level <= 2 { 8.0 } else { 4.0 };
+                let h = self.runs(runs, &fmt, x, top, w, fg);
+                let mut y2 = top + h + 4.0;
+                if *level <= 2 {
+                    self.items.push(PItem::Fill { r: RectF::new(x, y2, x + w, y2 + 1.0), fill: Fill::Border });
+                    y2 += 6.0;
+                }
+                y2 + gap * 0.5
+            }
+            Block::Para(runs) => {
+                let fmt = self.f.body.clone();
+                y + self.runs(runs, &fmt, x, y, w, fg) + gap
+            }
+            Block::Code { text, .. } => {
+                let fmt = self.f.mono.clone();
+                let idx = self.items.len();
+                let h = self.plain(if text.is_empty() { " " } else { text }, &fmt, x + 10.0, y + 8.0, w - 20.0, SLOT_FG);
+                self.items.insert(idx, PItem::Fill { r: RectF::new(x, y, x + w, y + h + 16.0), fill: Fill::CodeBg });
+                y + h + 16.0 + gap
+            }
+            Block::Quote(inner) => {
+                let mut y2 = y;
+                let bar_idx = self.items.len();
+                for c in inner {
+                    y2 = self.node(c, x + 16.0, y2, w - 16.0, depth + 1);
+                }
+                let end = (y2 - gap).max(y + 4.0);
+                self.items.insert(bar_idx, PItem::Fill { r: RectF::new(x, y, x + 4.0, end), fill: Fill::QuoteBar });
+                end + gap
+            }
+            Block::List { ordered, start, items } => {
+                let mut y2 = y;
+                let indent = 26.0;
+                for (k, it) in items.iter().enumerate() {
+                    let marker = match (it.task, ordered) {
+                        (Some(true), _) => "\u{2611}".to_string(),
+                        (Some(false), _) => "\u{2610}".to_string(),
+                        (None, true) => format!("{}.", start + k as u64),
+                        (None, false) => if depth.is_multiple_of(2) { "\u{2022}" } else { "\u{25E6}" }.to_string(),
+                    };
+                    let bf = self.f.bullet.clone();
+                    self.plain(&marker, &bf, x + 4.0, y2, indent, SLOT_MUTED);
+                    let mut y3 = y2;
+                    for (bi, c) in it.blocks.iter().enumerate() {
+                        y3 = self.node(c, x + indent, y3, w - indent, depth + 1);
+                        if bi + 1 == it.blocks.len() {
+                            y3 -= gap * 0.6; // tighter list items
+                        }
+                    }
+                    if it.blocks.is_empty() {
+                        y3 += BODY * 1.4;
+                    }
+                    y2 = y3.max(y2 + BODY);
+                }
+                y2 + gap * 0.6
+            }
+            Block::Rule => {
+                self.items.push(PItem::Fill { r: RectF::new(x, y + 6.0, x + w, y + 8.0), fill: Fill::Border });
+                y + 14.0 + gap
+            }
+            Block::Table { header, align, rows } => self.table(header, align, rows, x, y, w) + gap,
+        }
+    }
+
+    fn table(&mut self, header: &[Vec<Run>], align: &[Align], rows: &[Vec<Vec<Run>>], x: f32, y: f32, w: f32) -> f32 {
+        let cols = align.len().max(1);
+        let pad = 8.0;
+        // Natural widths.
+        let mut nat = vec![30.0f32; cols];
+        let measure = |dw: &Dw, runs: &[Run], fmt: &IDWriteTextFormat| -> f32 {
+            let t = markdown::plain(runs);
+            dw.layout_str(&t, fmt, 100_000.0, 1000.0).map(|l| gfx::layout_metrics(&l).widthIncludingTrailingWhitespace).unwrap_or(0.0)
+        };
+        let hfmt = self.f.heads[4].clone();
+        let bfmt = self.f.body.clone();
+        for (c, cell) in header.iter().enumerate().take(cols) {
+            nat[c] = nat[c].max(measure(self.dw, cell, &hfmt) + 2.0 * pad);
+        }
+        for r in rows {
+            for (c, cell) in r.iter().enumerate().take(cols) {
+                nat[c] = nat[c].max(measure(self.dw, cell, &bfmt) + 2.0 * pad);
+            }
+        }
+        let total: f32 = nat.iter().sum();
+        let widths: Vec<f32> = if total > w { nat.iter().map(|n| (n * w / total).max(24.0)).collect() } else { nat };
+        let table_w: f32 = widths.iter().sum();
+        let mut yy = y;
+        let all: Vec<(&[Vec<Run>], bool)> = std::iter::once((header, true)).chain(rows.iter().map(|r| (r.as_slice(), false))).collect();
+        for (cells, is_head) in all {
+            let start = self.items.len();
+            let mut xx = x;
+            let mut row_h: f32 = 0.0;
+            for (c, &width) in widths.iter().enumerate().take(cols) {
+                let runs: &[Run] = cells.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
+                let fmt = if is_head { hfmt.clone() } else { bfmt.clone() };
+                let cw = width - 2.0 * pad;
+                let idx = self.items.len();
+                let h = self.runs(runs, &fmt, xx + pad, yy + pad * 0.6, cw.max(4.0), self.pal.fg);
+                // Alignment: shift the layout.
+                if let Some(PItem::Text { layout, .. }) = self.items.get(idx) {
+                    unsafe {
+                        let _ = layout.SetTextAlignment(match align.get(c) {
+                            Some(Align::Center) => DWRITE_TEXT_ALIGNMENT_CENTER,
+                            Some(Align::Right) => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+                        });
+                    }
+                }
+                row_h = row_h.max(h + pad * 1.2);
+                xx += width;
+            }
+            if is_head {
+                self.items.insert(start, PItem::Fill { r: RectF::new(x, yy, x + table_w, yy + row_h), fill: Fill::HeaderBg });
+            }
+            // Grid lines.
+            self.items.push(PItem::Fill { r: RectF::new(x, yy, x + table_w, yy + 1.0), fill: Fill::Border });
+            let mut gx = x;
+            for wcol in &widths {
+                self.items.push(PItem::Fill { r: RectF::new(gx, yy, gx + 1.0, yy + row_h), fill: Fill::Border });
+                gx += wcol;
+            }
+            self.items.push(PItem::Fill { r: RectF::new(gx - 1.0, yy, gx, yy + row_h), fill: Fill::Border });
+            yy += row_h;
+        }
+        self.items.push(PItem::Fill { r: RectF::new(x, yy, x + table_w, yy + 1.0), fill: Fill::Border });
+        yy + 1.0
+    }
+}

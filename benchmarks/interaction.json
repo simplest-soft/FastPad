@@ -1,0 +1,17 @@
+{
+  "keystrokes": 400,
+  "keystroke_p50_ms": 0.7525000000000001,
+  "keystroke_p95_ms": 0.9363,
+  "keystroke_max_ms": 3.7423,
+  "caret_move_p50_ms": 0.3989,
+  "caret_move_p95_ms": 0.9144,
+  "scroll_p50_ms": 0.7501,
+  "checkpoint_ms": 0.022,
+  "checkpoint_ui_ms": 0.1575,
+  "first_snapshot_ms": 10.198,
+  "idle_cpu_ms": 1.9838988736044998,
+  "idle_ui_thread_ms": 1.069302175562482,
+  "idle_window_ms": 3000,
+  "private_bytes": 9068544,
+  "renderer": "gdi"
+}
