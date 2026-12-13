@@ -25,7 +25,7 @@ To restore your work after a restart or a crash, Lightpad saves the following on
 computer only:
 
 | What | Why |
-|---|---|
+| --- | --- |
 | Settings (`settings.json`) | Your preferences, such as theme, font and keyboard shortcuts. |
 | Session | The files you have open (their paths), their order, caret position, selection, scroll position, encoding and language, so they reopen as you left them. |
 | Recovery data | The text of tabs with unsaved changes, so it is not lost if Windows or Lightpad closes unexpectedly. |

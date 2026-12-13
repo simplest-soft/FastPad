@@ -323,6 +323,10 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("lightpad-shell-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The shell gives long paths, while %TEMP% can be a short 8.3 one (C:\Users\RUNNER~1 on
+        // CI runners): compare with the long form (canonicalize, without its \\?\ prefix).
+        let long = std::fs::canonicalize(&dir).unwrap();
+        let dir = PathBuf::from(long.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&long.to_string_lossy()).to_string());
         let a = dir.join("a b.txt");
         let b = dir.join("c.txt");
         std::fs::write(&a, "x").unwrap();
