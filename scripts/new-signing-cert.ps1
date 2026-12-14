@@ -18,7 +18,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Subject = 'CN=Lightpad Test Signing',
+    # The Microsoft Store publisher (packaging\msix\AppxManifest.xml), so test-signed MSIX
+    # packages have the same identity as the Store's.
+    [string]$Subject = 'CN=35F3AD5E-D69B-43E0-8A32-68B836A001CF',
     [int]$Years = 3,
     [switch]$ExportPfx
 )

@@ -5,8 +5,23 @@
 mod icon;
 
 fn main() {
-    let out = std::env::args().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("msix-assets"));
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--listing <folder>`: the Microsoft Store listing's 1:1 app tile icons (Partner Center >
+    // Store listing > Store logos) instead of the package's own logos.
+    let listing = args.first().is_some_and(|a| a == "--listing");
+    if listing {
+        args.remove(0);
+    }
+    let out = args.first().map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("msix-assets"));
     std::fs::create_dir_all(&out).unwrap();
+    if listing {
+        for size in [300u32, 150, 71] {
+            let png = icon::png_encode(size, size, &icon::icon_rgba(size));
+            std::fs::write(out.join(format!("Lightpad-{size}x{size}.png")), png).unwrap();
+        }
+        println!("written {}", out.display());
+        return;
+    }
     // (file, size): Square44x44Logo, StoreLogo (50), Square150x150Logo, plus target sizes for the taskbar.
     let assets: [(&str, u32); 7] = [
         ("Square44x44Logo.png", 44),

@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Lightpad MSIX manifest template. scripts\package.ps1 fills in __VERSION__ (a.b.c.0) and
-  __PUBLISHER__ (taken from the signing certificate's subject: they must match exactly).
-  Never change Identity Name or Publisher of a released package: a different one installs
-  side by side instead of updating.
+  Lightpad MSIX manifest template. scripts\package.ps1 fills in __VERSION__ (a.b.c.0).
+  The identity is the Microsoft Store's (Partner Center > Product management > Product
+  identity), so one package serves the Store (which signs it) and test installs (signed with a
+  certificate whose subject is the same publisher, see scripts\new-signing-cert.ps1).
+  Never change Identity Name or Publisher: a different one installs side by side instead of
+  updating.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -18,7 +20,7 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 desktop desktop4 desktop5 desktop6 desktop7 com rescap">
 
-  <Identity Name="Lightpad.Editor" Publisher="__PUBLISHER__" Version="__VERSION__" ProcessorArchitecture="x64"/>
+  <Identity Name="Simplestsoft.Lightpad" Publisher="CN=35F3AD5E-D69B-43E0-8A32-68B836A001CF" Version="__VERSION__" ProcessorArchitecture="x64"/>
 
   <Properties>
     <DisplayName>Lightpad</DisplayName>

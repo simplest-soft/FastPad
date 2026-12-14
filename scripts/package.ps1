@@ -7,10 +7,13 @@
 
   - Portable zip: lightpad.exe, install.ps1 / uninstall.ps1, README, LICENSE.
   - MSI (WiX v3 through cargo-wix): per-user or per-machine, see wix\main.wxs.
-  - MSIX (-Msix): includes the Windows 11 Explorer command (lightpad_shell.dll). Must be signed
-    to be installed: -Sign, or Developer Mode with Add-AppxPackage -Register.
-  - -Sign signs the exe, DLL, MSI and MSIX with the certificate whose thumbprint is in
-    .signing\thumbprint.txt (scripts\new-signing-cert.ps1) or given with -Thumbprint.
+  - MSIX (-Msix): includes the Windows 11 Explorer command (lightpad_shell.dll). It has the
+    Microsoft Store identity (packaging\msix\AppxManifest.xml): upload it as is, the Store signs
+    it. Installing it elsewhere needs a signature (-Sign with a certificate whose subject is the
+    Store publisher) or Developer Mode with Add-AppxPackage -Register.
+  - -Sign signs the exe, DLL and MSI with the certificate whose thumbprint is in
+    .signing\thumbprint.txt (scripts\new-signing-cert.ps1) or given with -Thumbprint, and the
+    MSIX too when the certificate's subject is the Store publisher.
     -Timestamp adds an RFC 3161 timestamp (network access to the timestamp server).
 
   Tools are downloaded on first use into .tools\ (git-ignored), from their official sources,
@@ -175,22 +178,24 @@ try {
         Copy-Item (Join-Path $bin 'lightpad.exe') $layout
         Copy-Item (Join-Path $bin 'lightpad_shell.dll') $layout
         Copy-Item (Join-Path $root 'LICENSE') (Join-Path $layout 'LICENSE.txt')
-        # The publisher must equal the signing certificate's subject exactly.
-        $publisher = 'CN=Lightpad Test Signing'
-        if ($Sign) {
-            $tp = Get-SigningThumbprint
-            $cert = Get-Item "Cert:\CurrentUser\My\$tp"
-            $publisher = $cert.Subject
-        }
         $manifest = [IO.File]::ReadAllText((Join-Path $root 'packaging\msix\AppxManifest.xml'))
-        $manifest = $manifest.Replace('__VERSION__', "$version.0").Replace('__PUBLISHER__', [Security.SecurityElement]::Escape($publisher))
+        $manifest = $manifest.Replace('__VERSION__', "$version.0")
+        # A signature must come from a certificate whose subject is the manifest's publisher
+        # exactly; with any other certificate the MSIX stays unsigned (the Store signs it).
+        $publisher = ([xml]$manifest).Package.Identity.Publisher
+        $signMsix = $false
+        if ($Sign) {
+            $subject = (Get-Item "Cert:\CurrentUser\My\$(Get-SigningThumbprint)").Subject
+            $signMsix = $subject -eq $publisher
+            if (-not $signMsix) { Write-Warning "MSIX left unsigned: the certificate is '$subject', the package publisher '$publisher'." }
+        }
         [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest, (New-Object Text.UTF8Encoding($false)))
         $makeappx = Get-SdkTool 'makeappx.exe'
         $msixFile = Join-Path $dist "Lightpad-$version-x64.msix"
         Invoke-Native $makeappx @('pack', '/o', '/h', 'SHA256', '/d', $layout, '/p', $msixFile)
         Remove-Item -Recurse -Force $layout
-        if ($Sign) { Invoke-Sign @($msixFile) }
-        Write-Host "MSIX:     $msixFile$(if (-not $Sign) { ' (unsigned: install with Developer Mode only)' })"
+        if ($signMsix) { Invoke-Sign @($msixFile) }
+        Write-Host "MSIX:     $msixFile$(if (-not $signMsix) { ' (unsigned: for the Microsoft Store, which signs it, or Developer Mode)' })"
     }
 
     # Checksums: one list for the release notes, and one <package>.sha256 next to each package

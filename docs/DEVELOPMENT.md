@@ -136,10 +136,16 @@ versions and SHA-256 checks; nothing is installed system-wide.
 
 ### MSIX
 
-`-Msix` builds `Lightpad-<v>-x64.msix` with `lightpad_shell.dll`, which adds "Edit with Light
-Text" to the compact Windows 11 context menu. File writes are not virtualized, so the MSIX uses
-the same data folder as the other builds. The manifest's `Publisher` is taken from the signing
-certificate.
+`-Msix` builds `Lightpad-<v>-x64.msix` with `lightpad_shell.dll`, which adds "Edit with
+Lightpad" to the compact Windows 11 context menu. File writes are not virtualized, so the MSIX uses
+the same data folder as the other builds.
+
+There is one MSIX, with the Microsoft Store identity from Partner Center (Product management >
+Product identity): `Simplestsoft.Lightpad`, publisher `CN=35F3AD5E-D69B-43E0-8A32-68B836A001CF`.
+Upload it unsigned; the Store signs it. Outside the Store it installs with Developer Mode, or
+signed with a certificate whose subject is that publisher (`scripts\new-signing-cert.ps1`
+creates one); `-Sign` with any other certificate leaves the MSIX unsigned, with a warning. Never
+change the name or publisher, and raise the version in `Cargo.toml` for every Store submission.
 
 ### Signing
 
