@@ -362,7 +362,8 @@ fn preview_links_open_files_next_to_the_document() {
     let doc = t.dir.join("doc.md");
     std::fs::write(&doc, "[other](other.md#top)\n\n[anchor](#here)\n\n[missing](missing.md)\n").unwrap();
     t.with(|a| a.open_paths(std::slice::from_ref(&doc)));
-    t.exec(Command::MarkdownPreview);
+    // A Markdown file opens with its preview.
+    t.with(|a| assert!(a.preview_visible()));
     t.render();
     let links: Vec<(RectF, String)> = t.with(|a| a.preview.links.clone());
     assert_eq!(links.len(), 3, "{links:?}");

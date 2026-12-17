@@ -357,8 +357,8 @@ try {
             Check 'find field has the text pattern' ($ftp.DocumentRange.GetText(-1) -eq 'second')
         }
         # The Markdown preview: its links are hyperlinks (not invoked here: that would open a browser).
+        # A Markdown file opens with its preview: no command needed.
         Check 'markdown tab' (Select-Tab $h7 'uia.md')
-        Invoke-Command $h7 'view.markdown_preview'
         $script:link = $null
         Check 'preview link exposed' (Wait-Until { $script:link = Find-Element $win 'the site'; $null -ne $script:link })
         if ($null -ne $script:link) {

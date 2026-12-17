@@ -583,7 +583,14 @@ impl App {
         match Document::open(id, path, forced, self.settings.default_line_ending) {
             Ok(mut d) => {
                 d.word_wrap = self.settings.word_wrap;
-                self.insert_opened(d);
+                let i = self.insert_opened(d);
+                // A Markdown file opens with its preview. (Restored tabs keep their own state.)
+                if self.doc_lang(i) == Lang::Markdown {
+                    self.docs.get_mut(i).unwrap().preview = true;
+                    self.preview.invalidate();
+                    self.schedule_checkpoint();
+                    self.invalidate();
+                }
                 true
             }
             Err(e) => {

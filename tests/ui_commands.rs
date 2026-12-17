@@ -171,6 +171,24 @@ fn view_line_ending_and_encoding_commands() {
 }
 
 #[test]
+fn markdown_files_open_with_the_preview() {
+    let t = TestApp::new();
+    let md = file(&t, "notes.md", "# Notes\n\nText.\n");
+    let txt = file(&t, "notes.txt", "# Notes\n");
+    t.with(|a| a.open_paths(std::slice::from_ref(&md)));
+    t.with(|a| assert!(a.doc().preview && a.preview_visible()));
+    t.render();
+    t.with(|a| assert!(a.geom.preview.is_some()));
+    // Closing the preview sticks: opening the file again only activates its tab.
+    t.exec(Command::MarkdownPreview);
+    t.with(|a| a.open_paths(std::slice::from_ref(&md)));
+    t.with(|a| assert!(!a.doc().preview));
+    // Other files open without it.
+    t.with(|a| a.open_paths(std::slice::from_ref(&txt)));
+    t.with(|a| assert!(!a.doc().preview && !a.preview_visible()));
+}
+
+#[test]
 fn menu_check_and_enabled_states() {
     let t = TestApp::new();
     let p = file(&t, "s.md", "# x");
