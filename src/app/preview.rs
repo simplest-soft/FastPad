@@ -383,24 +383,17 @@ impl Builder<'_> {
         let text: String = runs.iter().map(|r| r.text.as_str()).collect();
         let start = self.note_text(&text);
         let Ok(l) = self.dw.layout_str(&text, fmt, w, 100_000.0) else { return 0.0 };
-        let mono = HSTRING::from(self.mono_family.as_str());
+        style_fonts(&l, runs, &self.mono_family);
         let mut pos = 0u32;
         let mut link_ranges = Vec::new();
         for r in runs {
             let len = r.text.encode_utf16().count() as u32;
             let range = DWRITE_TEXT_RANGE { startPosition: pos, length: len };
             unsafe {
-                if r.bold {
-                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-                }
-                if r.italic {
-                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                }
                 if r.strike {
                     let _ = l.SetStrikethrough(true, range);
                 }
                 if r.code {
-                    let _ = l.SetFontFamilyName(&mono, range);
                     gfx::set_effect(self.dw, &l, Tok::Code as usize, pos, len);
                 }
                 if let Some(u) = &r.link {
@@ -525,24 +518,28 @@ impl Builder<'_> {
     fn table(&mut self, header: &[Vec<Run>], align: &[Align], rows: &[Vec<Vec<Run>>], x: f32, y: f32, w: f32) -> f32 {
         let cols = align.len().max(1);
         let pad = 8.0;
-        // Natural widths.
+        // Per column: the natural width (all on one line) and the minimum width (longest word).
         let mut nat = vec![30.0f32; cols];
-        let measure = |dw: &Dw, runs: &[Run], fmt: &IDWriteTextFormat| -> f32 {
-            let t = markdown::plain(runs);
-            dw.layout_str(&t, fmt, 100_000.0, 1000.0).map(|l| gfx::layout_metrics(&l).widthIncludingTrailingWhitespace).unwrap_or(0.0)
+        let mut min = vec![30.0f32; cols];
+        let mono = self.mono_family.clone();
+        let measure = |dw: &Dw, runs: &[Run], fmt: &IDWriteTextFormat| -> (f32, f32) {
+            // Same text and fonts as `runs` draws, so code spans are measured in the mono font.
+            let t: String = runs.iter().map(|r| r.text.as_str()).collect();
+            let Ok(l) = dw.layout_str(&t, fmt, 100_000.0, 1000.0) else { return (0.0, 0.0) };
+            style_fonts(&l, runs, &mono);
+            let max = gfx::layout_metrics(&l).widthIncludingTrailingWhitespace;
+            let min = unsafe { l.DetermineMinWidth() }.unwrap_or(max);
+            (min.min(max), max)
         };
         let hfmt = self.f.heads[4].clone();
         let bfmt = self.f.body.clone();
-        for (c, cell) in header.iter().enumerate().take(cols) {
-            nat[c] = nat[c].max(measure(self.dw, cell, &hfmt) + 2.0 * pad);
+        let cells = header.iter().map(|c| (c, &hfmt)).enumerate().take(cols).chain(rows.iter().flat_map(|r| r.iter().map(|c| (c, &bfmt)).enumerate().take(cols)));
+        for (c, (cell, fmt)) in cells {
+            let (lo, hi) = measure(self.dw, cell, fmt);
+            min[c] = min[c].max(lo + 2.0 * pad);
+            nat[c] = nat[c].max(hi + 2.0 * pad);
         }
-        for r in rows {
-            for (c, cell) in r.iter().enumerate().take(cols) {
-                nat[c] = nat[c].max(measure(self.dw, cell, &bfmt) + 2.0 * pad);
-            }
-        }
-        let total: f32 = nat.iter().sum();
-        let widths: Vec<f32> = if total > w { nat.iter().map(|n| (n * w / total).max(24.0)).collect() } else { nat };
+        let widths = column_widths(&min, &nat, w);
         let table_w: f32 = widths.iter().sum();
         let mut yy = y;
         let all: Vec<(&[Vec<Run>], bool)> = std::iter::once((header, true)).chain(rows.iter().map(|r| (r.as_slice(), false))).collect();
@@ -584,5 +581,69 @@ impl Builder<'_> {
         }
         self.items.push(PItem::Fill { r: RectF::new(x, yy, x + table_w, yy + 1.0), fill: Fill::Border });
         yy + 1.0
+    }
+}
+
+/// Sets the fonts of a layout of the runs' text: bold, italic, and the mono family for code.
+fn style_fonts(l: &IDWriteTextLayout, runs: &[Run], mono_family: &str) {
+    let mono = HSTRING::from(mono_family);
+    let mut pos = 0u32;
+    for r in runs {
+        let len = r.text.encode_utf16().count() as u32;
+        let range = DWRITE_TEXT_RANGE { startPosition: pos, length: len };
+        unsafe {
+            if r.bold {
+                let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+            }
+            if r.italic {
+                let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+            }
+            if r.code {
+                let _ = l.SetFontFamilyName(&mono, range);
+            }
+        }
+        pos += len;
+    }
+}
+
+/// Column widths for a table of width at most `w`, as browsers lay out an automatic table:
+/// natural widths if they fit; otherwise each column keeps its minimum (longest word) and the
+/// space left is shared in proportion to how much wider each column would like to be. If even
+/// the minimums do not fit, they are scaled down.
+fn column_widths(min: &[f32], nat: &[f32], w: f32) -> Vec<f32> {
+    let total_nat: f32 = nat.iter().sum();
+    if total_nat <= w {
+        return nat.to_vec();
+    }
+    let total_min: f32 = min.iter().sum();
+    if total_min >= w {
+        return min.iter().map(|m| (m * w / total_min).max(24.0)).collect();
+    }
+    let extra = w - total_min;
+    let want = total_nat - total_min;
+    min.iter().zip(nat).map(|(m, n)| m + (n - m) * extra / want).collect()
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::column_widths;
+
+    #[test]
+    fn natural_widths_when_they_fit() {
+        assert_eq!(column_widths(&[20.0, 20.0], &[50.0, 60.0], 200.0), vec![50.0, 60.0]);
+    }
+
+    #[test]
+    fn short_columns_keep_their_width_next_to_a_long_one() {
+        // Two short columns and one long paragraph column.
+        let w = column_widths(&[90.0, 60.0, 100.0], &[120.0, 70.0, 3000.0], 800.0);
+        assert!(w[0] >= 90.0 && w[1] >= 60.0, "{w:?}");
+        assert!((w.iter().sum::<f32>() - 800.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn minimums_scaled_when_too_wide() {
+        let w = column_widths(&[300.0, 300.0], &[600.0, 600.0], 300.0);
+        assert!((w[0] - 150.0).abs() < 0.01 && (w[1] - 150.0).abs() < 0.01);
     }
 }

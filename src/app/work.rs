@@ -63,12 +63,19 @@ impl Workers {
     }
 }
 
+/// Stack size of a worker thread. The parsers and writers recurse up to their nesting limits
+/// (JSON and XML 512, YAML and TOML 256); the deepest input needs under 512 KiB in a release
+/// build but up to 2 MiB in a debug build, the default. Windows commits stack pages only as they
+/// are used, so a bigger reserve costs nothing. `tests/depth_limits.rs` checks this size.
+pub const WORKER_STACK: usize = 8 << 20;
+
 pub(crate) fn spawn<F: FnOnce() -> WorkResult + Send + 'static>(app: &mut App, f: F) {
     let tx = app.work.tx.clone();
     let hwnd = app.hwnd.0 as isize;
     app.work.running += 1;
     std::thread::Builder::new()
         .name("work".into())
+        .stack_size(WORKER_STACK)
         .spawn(move || {
             let r = f();
             let _ = tx.send(r);
