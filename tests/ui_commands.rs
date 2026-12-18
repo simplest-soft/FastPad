@@ -159,9 +159,9 @@ fn view_line_ending_and_encoding_commands() {
     let after = t.with(|a| (a.settings.line_numbers, a.settings.highlight_current_line, a.settings.show_status_bar));
     assert_eq!(after, (!before.0, !before.1, !before.2));
     t.exec(Command::ZoomOut);
-    t.with(|a| assert_eq!(a.zoom, -1.0));
+    t.with(|a| assert_eq!(a.look.zoom, -1.0));
     t.exec(Command::ThemeDark);
-    t.with(|a| assert!(a.dark));
+    t.with(|a| assert!(a.look.dark));
     t.exec(Command::ThemeSystem);
     // Find next/previous with nothing to find, and compare navigation without a comparison.
     for c in [Command::FindNext, Command::FindPrev, Command::PrevDiff, Command::CompareRefresh, Command::CloseCompare] {
@@ -225,7 +225,7 @@ fn theme_choice_is_remembered() {
     // The next start is dark.
     let dir = t.close();
     let t = TestApp::open_in(dir, &[]);
-    t.with(|a| assert!(a.dark && a.settings.theme == lightpad::config::Theme::Dark));
+    t.with(|a| assert!(a.look.dark && a.settings.theme == lightpad::config::Theme::Dark));
     t.exec(Command::ThemeLight);
     assert_eq!(lightpad::config::Settings::load(&path).settings.theme, lightpad::config::Theme::Light);
     t.exec(Command::ThemeSystem);
@@ -253,8 +253,8 @@ fn unknown_settings_are_ignored_and_underlined_with_a_tooltip() {
     // The key's row: find the underline and hover over the key.
     let (row_t, row_b, l, r, err) = t.with(|a| {
         let p = &a.view.placed[1];
-        let m = a.fonts.m;
-        (a.geom.text.t + p.y, a.geom.text.t + p.y + p.entry.height(&m), a.geom.text.l, a.geom.text.l + 200.0, a.pal.error)
+        let m = a.look.fonts.m;
+        (a.geom.text.t + p.y, a.geom.text.t + p.y + p.entry.height(&m), a.geom.text.l, a.geom.text.l + 200.0, a.look.pal.error)
     });
     let underlined = t.with(|a| {
         a.render();
@@ -285,7 +285,7 @@ fn unknown_settings_are_ignored_and_underlined_with_a_tooltip() {
     // Drawn below the mouse, with a border.
     let rect = t.with(|a| a.hover_tip_rect().unwrap());
     assert!(rect.t > mid);
-    let border = t.with(|a| a.pal.input_border);
+    let border = t.with(|a| a.look.pal.input_border);
     assert_eq!(t.pixel(rect.l + 0.5, rect.t + 0.5), Some(border));
     // Moving off the key (to the value), leaving, typing or clicking hides it.
     t.with(|a| a.on_mouse_move(r, mid));

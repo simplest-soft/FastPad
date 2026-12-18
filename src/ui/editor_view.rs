@@ -157,16 +157,9 @@ impl EditorView {
         let mut idx = 0;
         let mut line = first;
         let mut first_entry_height = None;
-        let mut extra_texts: Vec<String> = Vec::new();
-        while line < total {
-            let (text, sp) = if idx < texts.len() {
-                (std::mem::take(&mut texts[idx]), spans.get(idx).cloned().unwrap_or_default())
-            } else {
-                extra_texts.push(line_text(rope, line));
-                let t = extra_texts.last().unwrap().clone();
-                let s = spans_for(line, std::slice::from_ref(&t)).into_iter().next().unwrap_or_default();
-                (t, s)
-            };
+        // Every entry is at least one line high, so the estimated lines always fill the height.
+        while line < total && idx < texts.len() {
+            let (text, sp) = (std::mem::take(&mut texts[idx]), spans.get(idx).cloned().unwrap_or_default());
             let start_char = rope.line_to_char(line);
             let e = self.entry(p, text, &sp, gen_);
             let h = e.height(&p.metrics);
@@ -372,10 +365,4 @@ pub fn entry_range_rects(e: &LineEntry, a: usize, b: usize, m: &Metrics, wrap_co
         }
         None => Vec::new(),
     }
-}
-
-/// Row (visual line) index of column `col` inside a wrapped entry.
-pub fn entry_row_of(e: &LineEntry, col: usize, m: &Metrics, wrap_cols: Option<usize>) -> u32 {
-    let (_, y, _) = entry_caret(e, col, m, wrap_cols, 0.0);
-    (y / m.line_h).round().max(0.0) as u32
 }

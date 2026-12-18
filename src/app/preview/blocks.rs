@@ -1,0 +1,148 @@
+//! Laying out blocks: runs of styled text, headings, paragraphs, code, lists and quotes.
+
+use super::table::style_fonts;
+use super::{BODY, Builder, Fill, PItem};
+use crate::markdown::{Block, Node, Run};
+use crate::syntax::Tok;
+use crate::ui::gfx::{self, Color, RectF};
+use crate::ui::theme::{SLOT_FG, SLOT_LINK, SLOT_MUTED};
+use windows::Win32::Graphics::DirectWrite::*;
+
+impl Builder<'_> {
+    /// Lays out runs; returns the layout and its height.
+    pub(super) fn runs(&mut self, runs: &[Run], fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, default: Color) -> f32 {
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let start = self.note_text(&text);
+        let Ok(l) = self.dw.layout_str(&text, fmt, w, 100_000.0) else { return 0.0 };
+        style_fonts(&l, runs, &self.mono_family);
+        let mut pos = 0u32;
+        let mut link_ranges = Vec::new();
+        for r in runs {
+            let len = r.text.encode_utf16().count() as u32;
+            let range = DWRITE_TEXT_RANGE { startPosition: pos, length: len };
+            unsafe {
+                if r.strike {
+                    let _ = l.SetStrikethrough(true, range);
+                }
+                if r.code {
+                    gfx::set_effect(self.dw, &l, Tok::Code as usize, pos, len);
+                }
+                if let Some(u) = &r.link {
+                    let _ = l.SetUnderline(true, range);
+                    gfx::set_effect(self.dw, &l, SLOT_LINK, pos, len);
+                    link_ranges.push((pos, len, u.clone()));
+                }
+            }
+            pos += len;
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for (p, n, u) in link_ranges {
+            let name = String::from_utf16_lossy(&units[p as usize..(p + n) as usize]);
+            for rr in gfx::range_rects(&l, p, n) {
+                self.links.push((RectF::new(rr.l + x, rr.t + y, rr.r + x, rr.b + y), u.clone()));
+                self.link_names.push(name.clone());
+            }
+        }
+        let h = gfx::layout_metrics(&l).height;
+        self.text_items.push((start, text.chars().count(), self.items.len()));
+        self.items.push(PItem::Text { x, y, layout: l, default });
+        h
+    }
+
+    /// Appends a text item's text (and a line break) to the screen reader text; returns where
+    /// it starts.
+    fn note_text(&mut self, text: &str) -> usize {
+        let start = self.chars;
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.chars += text.chars().count() + 1;
+        start
+    }
+
+    fn plain(&mut self, text: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, slot: usize) -> f32 {
+        let start = self.note_text(text);
+        let Ok(l) = self.dw.layout_str(text, fmt, w, 100_000.0) else { return 0.0 };
+        let n = text.encode_utf16().count() as u32;
+        gfx::set_effect(self.dw, &l, slot, 0, n);
+        let h = gfx::layout_metrics(&l).height;
+        self.text_items.push((start, text.chars().count(), self.items.len()));
+        self.items.push(PItem::Text { x, y, layout: l, default: self.pal.fg });
+        h
+    }
+
+    /// Lays out a node at (x, y) with width w; returns the y after it.
+    pub(super) fn node(&mut self, n: &Node, x: f32, y: f32, w: f32, depth: usize) -> f32 {
+        let fg = self.pal.fg;
+        let gap = 10.0;
+        match &n.block {
+            Block::Heading(level, runs) => {
+                let fmt = self.f.heads[(*level as usize).clamp(1, 6) - 1].clone();
+                let top = y + if *level <= 2 { 8.0 } else { 4.0 };
+                let h = self.runs(runs, &fmt, x, top, w, fg);
+                let mut y2 = top + h + 4.0;
+                if *level <= 2 {
+                    self.items.push(PItem::Fill { r: RectF::new(x, y2, x + w, y2 + 1.0), fill: Fill::Border });
+                    y2 += 6.0;
+                }
+                y2 + gap * 0.5
+            }
+            Block::Para(runs) => {
+                let fmt = self.f.body.clone();
+                y + self.runs(runs, &fmt, x, y, w, fg) + gap
+            }
+            Block::Code { text, .. } => {
+                let fmt = self.f.mono.clone();
+                let idx = self.items.len();
+                let h = self.plain(if text.is_empty() { " " } else { text }, &fmt, x + 10.0, y + 8.0, w - 20.0, SLOT_FG);
+                self.items.insert(idx, PItem::Fill { r: RectF::new(x, y, x + w, y + h + 16.0), fill: Fill::CodeBg });
+                y + h + 16.0 + gap
+            }
+            Block::Quote(inner) => {
+                let mut y2 = y;
+                let bar_idx = self.items.len();
+                for c in inner {
+                    y2 = self.node(c, x + 16.0, y2, w - 16.0, depth + 1);
+                }
+                let end = (y2 - gap).max(y + 4.0);
+                self.items.insert(bar_idx, PItem::Fill { r: RectF::new(x, y, x + 4.0, end), fill: Fill::QuoteBar });
+                end + gap
+            }
+            Block::List { ordered, start, items } => {
+                let mut y2 = y;
+                let indent = 26.0;
+                for (k, it) in items.iter().enumerate() {
+                    let marker = match (it.task, ordered) {
+                        (Some(true), _) => "\u{2611}".to_string(),
+                        (Some(false), _) => "\u{2610}".to_string(),
+                        (None, true) => format!("{}.", start + k as u64),
+                        (None, false) => if depth.is_multiple_of(2) { "\u{2022}" } else { "\u{25E6}" }.to_string(),
+                    };
+                    let bf = self.f.bullet.clone();
+                    self.plain(&marker, &bf, x + 4.0, y2, indent, SLOT_MUTED);
+                    // The marker and the item read as one line.
+                    if self.text.ends_with('\n') {
+                        self.text.pop();
+                        self.text.push(' ');
+                    }
+                    let mut y3 = y2;
+                    for (bi, c) in it.blocks.iter().enumerate() {
+                        y3 = self.node(c, x + indent, y3, w - indent, depth + 1);
+                        if bi + 1 == it.blocks.len() {
+                            y3 -= gap * 0.6; // tighter list items
+                        }
+                    }
+                    if it.blocks.is_empty() {
+                        y3 += BODY * 1.4;
+                    }
+                    y2 = y3.max(y2 + BODY);
+                }
+                y2 + gap * 0.6
+            }
+            Block::Rule => {
+                self.items.push(PItem::Fill { r: RectF::new(x, y + 6.0, x + w, y + 8.0), fill: Fill::Border });
+                y + 14.0 + gap
+            }
+            Block::Table { header, align, rows } => self.table(header, align, rows, x, y, w) + gap,
+        }
+    }
+}

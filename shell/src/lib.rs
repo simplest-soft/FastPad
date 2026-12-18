@@ -102,19 +102,25 @@ pub fn exe_path() -> PathBuf {
     module_dir().unwrap_or_default().join(EXE_NAME)
 }
 
-#[cfg(test)]
+#[cfg(feature = "testkit")]
 thread_local! {
     /// Command lines Invoke would have started (tests never start the editor).
     static LAUNCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The command lines `Invoke` started since the last call (test builds start nothing).
+#[cfg(feature = "testkit")]
+pub fn take_launched() -> Vec<String> {
+    LAUNCHED.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
 fn launch(cmd: &str) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(feature = "testkit")]
     {
         LAUNCHED.with(|l| l.borrow_mut().push(cmd.to_string()));
         Ok(())
     }
-    #[cfg(not(test))]
+    #[cfg(not(feature = "testkit"))]
     {
         use windows::Win32::System::Threading::*;
         let mut wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
@@ -255,104 +261,4 @@ pub unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, riid: *const
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     if OBJECTS.load(Ordering::SeqCst) == 0 && LOCKS.load(Ordering::SeqCst) <= 0 { S_OK } else { S_FALSE }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quoting_follows_the_c_runtime_rules() {
-        assert_eq!(quote_arg(r"C:\a b\c.txt"), r#""C:\a b\c.txt""#);
-        assert_eq!(quote_arg(r"C:\dir\"), r#""C:\dir\\""#);
-        assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
-        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
-        assert_eq!(quote_arg(""), r#""""#);
-    }
-
-    #[test]
-    fn long_selections_are_split() {
-        let exe = Path::new(r"C:\Program Files\Lightpad\lightpad.exe");
-        let paths: Vec<String> = (0..2000).map(|i| format!(r"C:\some\fairly\long\folder\name\file number {i}.txt")).collect();
-        let cmds = command_lines(exe, &paths, MAX_COMMAND_LINE);
-        assert!(cmds.len() > 1);
-        assert!(cmds.iter().all(|c| c.len() <= MAX_COMMAND_LINE && c.starts_with(r#""C:\Program Files\Lightpad\lightpad.exe""#)));
-        let total: usize = cmds.iter().map(|c| c.matches("file number").count()).sum();
-        assert_eq!(total, 2000);
-        assert!(command_lines(exe, &[], MAX_COMMAND_LINE).is_empty());
-        assert!(command_lines(exe, &["x".repeat(40_000)], MAX_COMMAND_LINE).is_empty());
-    }
-
-    fn command() -> IExplorerCommand {
-        let mut f: Option<IClassFactory> = None;
-        let hr = unsafe { DllGetClassObject(&CLSID_EDIT_WITH_LIGHTPAD, &IClassFactory::IID, &mut f as *mut _ as *mut *mut c_void) };
-        assert_eq!(hr, S_OK);
-        let f = f.unwrap();
-        unsafe { f.CreateInstance::<Option<&IUnknown>, IExplorerCommand>(None) }.unwrap()
-    }
-
-    #[test]
-    fn class_factory_and_command_metadata() {
-        let mut p: *mut c_void = std::ptr::null_mut();
-        let other = GUID::from_u128(1);
-        assert_eq!(unsafe { DllGetClassObject(&other, &IClassFactory::IID, &mut p) }, CLASS_E_CLASSNOTAVAILABLE);
-        assert_eq!(unsafe { DllGetClassObject(std::ptr::null(), &IClassFactory::IID, &mut p) }, E_POINTER);
-        let c = command();
-        unsafe {
-            let t = c.GetTitle(None).unwrap();
-            assert_eq!(t.to_string().unwrap(), TITLE);
-            CoTaskMemFree(Some(t.0 as *const c_void));
-            let i = c.GetIcon(None).unwrap();
-            assert!(i.to_string().unwrap().ends_with("lightpad.exe,0"));
-            CoTaskMemFree(Some(i.0 as *const c_void));
-            assert_eq!(c.GetState(None, false).unwrap(), ECS_ENABLED.0 as u32);
-            assert_eq!(c.GetCanonicalName().unwrap(), CLSID_EDIT_WITH_LIGHTPAD);
-            assert_eq!(c.GetFlags().unwrap(), ECF_DEFAULT.0 as u32);
-            assert!(c.GetToolTip(None).is_err());
-            assert!(c.EnumSubCommands().is_err());
-        }
-        assert_eq!(DllCanUnloadNow(), S_FALSE);
-        drop(c);
-        assert_eq!(DllCanUnloadNow(), S_OK);
-    }
-
-    #[test]
-    fn invoke_opens_the_selected_files() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        let dir = std::env::temp_dir().join(format!("lightpad-shell-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // The shell gives long paths, while %TEMP% can be a short 8.3 one (C:\Users\RUNNER~1 on
-        // CI runners): compare with the long form (canonicalize, without its \\?\ prefix).
-        let long = std::fs::canonicalize(&dir).unwrap();
-        let dir = PathBuf::from(long.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&long.to_string_lossy()).to_string());
-        let a = dir.join("a b.txt");
-        let b = dir.join("c.txt");
-        std::fs::write(&a, "x").unwrap();
-        std::fs::write(&b, "y").unwrap();
-        let items: IShellItemArray = unsafe {
-            let ia: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(a.as_os_str()), None).unwrap();
-            let ib: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(b.as_os_str()), None).unwrap();
-            let pa = SHGetIDListFromObject(&ia).unwrap();
-            let pb = SHGetIDListFromObject(&ib).unwrap();
-            let list = [pa as *const _, pb as *const _];
-            let arr = SHCreateShellItemArrayFromIDLists(&list).unwrap();
-            CoTaskMemFree(Some(pa as *const c_void));
-            CoTaskMemFree(Some(pb as *const c_void));
-            arr
-        };
-        LAUNCHED.with(|l| l.borrow_mut().clear());
-        unsafe { command().Invoke(&items, None) }.unwrap();
-        let launched = LAUNCHED.with(|l| l.borrow().clone());
-        assert_eq!(launched.len(), 1);
-        assert!(launched[0].contains(&quote_arg(&a.to_string_lossy())), "{}", launched[0]);
-        assert!(launched[0].contains(&quote_arg(&b.to_string_lossy())));
-        assert!(launched[0].starts_with('"') && launched[0].contains("lightpad.exe\""));
-        // Nothing selected: nothing started.
-        LAUNCHED.with(|l| l.borrow_mut().clear());
-        unsafe { command().Invoke(None, None) }.unwrap();
-        assert!(LAUNCHED.with(|l| l.borrow().is_empty()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -74,7 +74,7 @@ jobs:
       - name: Tests
         run: cargo test --release
       - name: Shell extension tests
-        run: cargo test --release -p lightpad_shell
+        run: cargo test --release -p lightpad_shell --features testkit
 
   test-testkit:
     runs-on: windows-latest
@@ -94,11 +94,13 @@ jobs:
       - *cache
       - *toolchain
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features lightpad/testkit -- -D warnings
+        run: cargo clippy --workspace --all-targets --features lightpad/testkit,lightpad_shell/testkit -- -D warnings
       - name: Format
         run: cargo fmt --all -- --check
       - name: Shortcuts doc
         run: cargo run --release --example shortcuts_doc -- --check
+      - name: Structure (file size, no tests in src)
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\check-structure.ps1
 
   e2e:
     runs-on: windows-latest

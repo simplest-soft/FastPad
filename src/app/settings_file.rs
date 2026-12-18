@@ -88,9 +88,9 @@ impl App {
     /// Where the tooltip is drawn: below the mouse, kept inside the window.
     pub fn hover_tip_rect(&mut self) -> Option<RectF> {
         let (text, x, y) = self.hover_tip.clone()?;
-        let ui = self.fonts.ui.clone();
+        let ui = self.look.fonts.ui.clone();
         let w = self.text_width(&text, &ui) + 16.0;
-        let h = self.fonts.ui_m.line_h + 10.0;
+        let h = self.look.fonts.ui_m.line_h + 10.0;
         let (cw, ch) = self.client;
         let l = x.min(cw - w).max(0.0);
         let t = if y + 20.0 + h <= ch { y + 20.0 } else { (y - 8.0 - h).max(0.0) };
@@ -101,9 +101,9 @@ impl App {
     pub(super) fn paint_hover_tip(&mut self) {
         let Some(r) = self.hover_tip_rect() else { return };
         let Some((text, ..)) = self.hover_tip.clone() else { return };
-        self.surface.fill(r, self.pal.input_bg);
-        outline(&mut self.surface, r, 1.0, self.pal.input_border);
-        let ui = self.fonts.ui.clone();
-        self.text_at(&text, &ui, r.l + 8.0, r.t + 5.0, r.w(), self.pal.fg);
+        self.surface.fill(r, self.look.pal.input_bg);
+        outline(&mut self.surface, r, 1.0, self.look.pal.input_border);
+        let ui = self.look.fonts.ui.clone();
+        self.text_at(&text, &ui, r.l + 8.0, r.t + 5.0, r.w(), self.look.pal.fg);
     }
 }

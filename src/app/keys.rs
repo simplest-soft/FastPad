@@ -259,41 +259,41 @@ impl App {
         let g = self.geom.content;
         let mut p = self.keys.take().unwrap();
         let list = p.visible(&self.keymap);
-        let ui = self.fonts.ui.clone();
-        let bold = self.fonts.ui_bold.clone();
-        let lh = self.fonts.ui_m.line_h;
+        let ui = self.look.fonts.ui.clone();
+        let bold = self.look.fonts.ui_bold.clone();
+        let lh = self.look.fonts.ui_m.line_h;
         // Sizes follow the Windows "Text size" setting.
         let u = self.ui_scale();
         let (header_h, cols_h, row_h, footer_h) = (HEADER_H * u, COLS_H * u, ROW_H * u, FOOTER_H * u);
         let mut hits = Vec::new();
-        self.surface.fill(g, self.pal.bg);
+        self.surface.fill(g, self.look.pal.bg);
         // Header: title, filter, count, close.
         let hdr = RectF::new(g.l, g.t, g.r, g.t + header_h);
-        self.surface.fill(hdr, self.pal.chrome_bg);
+        self.surface.fill(hdr, self.look.pal.chrome_bg);
         let ty = hdr.t + (header_h - lh) / 2.0;
-        let title_w = self.text_at("Keyboard Shortcuts", &bold, g.l + 16.0, ty, 300.0, self.pal.fg);
+        let title_w = self.text_at("Keyboard Shortcuts", &bold, g.l + 16.0, ty, 300.0, self.look.pal.fg);
         let close = RectF::xywh(hdr.r - 40.0, hdr.t + 10.0, 28.0, 28.0);
         let close_hover = p.hover == Some(KeysHit::Close);
         self.paint_button(close, "", false, close_hover);
-        self.draw_x(close, self.pal.fg, if close_hover { self.pal.button_hover } else { self.pal.button_bg });
+        self.draw_x(close, self.look.pal.fg, if close_hover { self.look.pal.button_hover } else { self.look.pal.button_bg });
         hits.push((close, KeysHit::Close));
         let fl = g.l + 16.0 + title_w + 24.0;
         let field = RectF::new(fl, hdr.t + 10.0, (fl + 360.0).min(close.l - 170.0).max(fl + 80.0), hdr.t + 38.0);
         self.paint_field(field, &p.filter, true, super::a11y::KEYS_FILTER);
         if p.filter.text().is_empty() {
-            self.text_at("Filter by name, id or shortcut", &ui, field.l + 7.0, field.t + (field.h() - lh) / 2.0, field.w() - 12.0, self.pal.muted);
+            self.text_at("Filter by name, id or shortcut", &ui, field.l + 7.0, field.t + (field.h() - lh) / 2.0, field.w() - 12.0, self.look.pal.muted);
         }
         hits.push((field, KeysHit::Filter));
         let count = if list.len() == Command::ALL.len() { format!("{} commands", list.len()) } else { format!("{} of {} commands", list.len(), Command::ALL.len()) };
-        self.text_at(&count, &ui, field.r + 12.0, ty, close.l - field.r - 20.0, self.pal.muted);
+        self.text_at(&count, &ui, field.r + 12.0, ty, close.l - field.r - 20.0, self.look.pal.muted);
         // Columns.
         let w = g.w();
         let (x_label, x_id, x_key) = (g.l + 16.0, g.l + (w * 0.30).max(200.0), g.l + (w * 0.56).max(400.0));
         let cols = RectF::new(g.l, hdr.b, g.r, hdr.b + cols_h);
-        self.surface.fill(RectF::new(g.l, cols.b - 1.0, g.r, cols.b), self.pal.border);
+        self.surface.fill(RectF::new(g.l, cols.b - 1.0, g.r, cols.b), self.look.pal.border);
         let cy = cols.t + (cols_h - lh) / 2.0;
         for (x, t) in [(x_label, "Command"), (x_id, "Id"), (x_key, "Shortcut")] {
-            self.text_at(t, &ui, x, cy, 200.0, self.pal.muted);
+            self.text_at(t, &ui, x, cy, 200.0, self.look.pal.muted);
         }
         // Rows.
         let body = RectF::new(g.l, cols.b, g.r, g.b - footer_h);
@@ -305,11 +305,11 @@ impl App {
             let cmd = list[i];
             let r = RectF::new(g.l, body.t + k as f32 * row_h, g.r, body.t + (k + 1) as f32 * row_h);
             if i == p.selected {
-                self.surface.fill(r, self.pal.selection_inactive);
+                self.surface.fill(r, self.look.pal.selection_inactive);
             }
             let y = r.t + (row_h - lh) / 2.0;
-            self.text_at(&cmd.plain_label(), &ui, x_label, y, x_id - x_label - 12.0, self.pal.fg);
-            self.text_at(cmd.id(), &ui, x_id, y, x_key - x_id - 12.0, self.pal.muted);
+            self.text_at(&cmd.plain_label(), &ui, x_label, y, x_id - x_label - 12.0, self.look.pal.fg);
+            self.text_at(cmd.id(), &ui, x_id, y, x_key - x_id - 12.0, self.look.pal.muted);
             // Buttons on the selected row (right to left); the shortcut gets the room left.
             let mut bx = r.r - 16.0;
             if i == p.selected {
@@ -329,13 +329,13 @@ impl App {
             }
             let key_w = (bx - x_key - 12.0).max(60.0);
             if p.recording == Some(cmd) {
-                self.text_at("Press the new shortcut", &bold, x_key, y, key_w, self.pal.accent);
+                self.text_at("Press the new shortcut", &bold, x_key, y, key_w, self.look.pal.accent);
             } else {
                 let keys = self.keymap.display_for(cmd);
-                let kw = if keys.is_empty() { 0.0 } else { self.text_at(&keys, &bold, x_key, y, key_w, self.pal.fg) + 10.0 };
+                let kw = if keys.is_empty() { 0.0 } else { self.text_at(&keys, &bold, x_key, y, key_w, self.look.pal.fg) + 10.0 };
                 if self.keymap.is_changed(cmd) {
                     let d = KeyChord::parse(cmd.default_keys()).map(|k| k.display()).unwrap_or_else(|| "none".into());
-                    self.text_at(&format!("(default: {d})"), &ui, x_key + kw, y, key_w - kw, self.pal.muted);
+                    self.text_at(&format!("(default: {d})"), &ui, x_key + kw, y, key_w - kw, self.look.pal.muted);
                 }
             }
             row_hits.push((r, KeysHit::Row(i)));
@@ -346,18 +346,18 @@ impl App {
         if list.len() > rows {
             let th = (body.h() * rows as f32 / list.len() as f32).max(20.0);
             let tt = body.t + (body.h() - th) * p.scroll as f32 / (list.len() - rows) as f32;
-            self.surface.fill(RectF::xywh(g.r - 6.0, tt, 4.0, th), self.pal.scroll_thumb);
+            self.surface.fill(RectF::xywh(g.r - 6.0, tt, 4.0, th), self.look.pal.scroll_thumb);
         }
         // Footer: the last change, or the keys.
         let foot = RectF::new(g.l, g.b - footer_h, g.r, g.b);
-        self.surface.fill(foot, self.pal.chrome_bg);
-        self.surface.fill(RectF::new(g.l, foot.t, g.r, foot.t + 1.0), self.pal.border);
+        self.surface.fill(foot, self.look.pal.chrome_bg);
+        self.surface.fill(RectF::new(g.l, foot.t, g.r, foot.t + 1.0), self.look.pal.border);
         let fy = foot.t + (footer_h - lh) / 2.0;
         let (text, color) = match (&p.message, p.recording) {
-            (Some((m, true)), _) => (m.clone(), self.pal.error),
-            (_, Some(cmd)) => (format!("Press the new shortcut for {}, or Esc to cancel.", cmd.plain_label()), self.pal.accent),
-            (Some((m, false)), None) => (format!("{m}. Saved to settings.json."), self.pal.fg),
-            (None, None) => ("Enter or double-click: change    Shift+Delete: remove    Shift+Backspace: reset to default    Esc: close".to_string(), self.pal.muted),
+            (Some((m, true)), _) => (m.clone(), self.look.pal.error),
+            (_, Some(cmd)) => (format!("Press the new shortcut for {}, or Esc to cancel.", cmd.plain_label()), self.look.pal.accent),
+            (Some((m, false)), None) => (format!("{m}. Saved to settings.json."), self.look.pal.fg),
+            (None, None) => ("Enter or double-click: change    Shift+Delete: remove    Shift+Backspace: reset to default    Esc: close".to_string(), self.look.pal.muted),
         };
         self.text_at(&text, &ui, g.l + 16.0, fy, g.w() - 32.0, color);
         p.hits = hits;

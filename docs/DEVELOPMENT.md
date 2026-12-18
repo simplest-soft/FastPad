@@ -24,23 +24,56 @@ cargo build --release          # target\release\lightpad.exe
 
 | Path | What |
 |---|---|
-| `src/main.rs`, `src/window.rs` | Entry point, single instance, window procedure, message loop |
-| `src/app/` | Application state: commands, input, painting, find, compare, preview, background work; `logic.rs` holds pure layout and argument logic |
-| `src/ui/` | Rendering surface (GDI DIB or Direct2D) with DirectWrite, theme, menus |
-| `src/editor/` | Text buffer (ropey), selections, multi-caret edits, undo, movement |
+| `src/main.rs`, `src/window/` | Entry point, single instance (`forward.rs`), window procedure routing messages by group (`msg_window.rs`, `msg_input.rs`, `msg_system.rs`), panic hook, message loop |
+| `src/app/` | The application (see [App](#app) below): commands, input, painting, find, compare, preview, background work |
+| `src/app/logic/` | Pure helpers: command-line arguments, tab layout, status and title text |
+| `src/ui/` | Rendering: `gfx/` (DirectWrite, text renderer, GDI DIB or Direct2D surface, layout queries), theme, menus, editor line layout |
+| `src/a11y/` | UI Automation: snapshot tree and text units; `uia/` holds the COM providers (element, patterns, text ranges) |
+| `src/editor/` | Text buffer (ropey), selections, multi-caret edits, undo history, movement; `ops/` for typing, line, transform and clipboard operations |
 | `src/document.rs`, `src/tabs.rs` | Documents and the tab list |
-| `src/encoding.rs` | Encoding detection, streaming decoders and encoders |
+| `src/encoding/` | Encoding detection, Windows-1252, streaming decoders and encoders |
 | `src/search.rs`, `src/diff.rs` | Find/replace and line/character diff |
-| `src/syntax/` | Incremental line lexers for 23 languages |
-| `src/format.rs`, `src/convert/` | Formatters and JSON/YAML/XML/CSV/TSV/TOML conversion |
-| `src/markdown.rs` | Markdown parser for the preview |
+| `src/syntax/` | Language table, incremental highlighter, line lexers for 23 languages (`lexers/`) |
+| `src/format/`, `src/convert/` | Formatters (JSON, XML, indentation, external programs) and JSON/YAML/XML/CSV/TSV/TOML conversion (one folder per format: reader and writer) |
+| `src/markdown/` | Markdown parser for the preview (lines, blocks, inlines) |
 | `src/recovery.rs`, `src/session.rs`, `src/storage/` | Crash journal, session store (Windows' own `winsqlite3.dll`), atomic writes |
-| `src/config.rs`, `src/shortcuts.rs` | `settings.json` and the command/shortcut table |
-| `src/platform.rs` | Thin wrappers over OS calls (clipboard, dialogs, processes, registry) |
-| `src/testkit.rs` | Test seams, only with the `testkit` feature |
+| `src/config/`, `src/shortcuts/` | `settings.json` (defaults, loading, text) and the command table, key chords, keymap and generated docs |
+| `src/platform/` | Thin wrappers over OS calls: dialogs, clipboard, processes, system settings and the registry |
+| `src/testkit/` | Test seams, only with the `testkit` feature: the `TestApp` driver and the prompt queue |
 | `shell/` | `lightpad_shell.dll`, the IExplorerCommand for the MSIX context menu |
 | `wix/`, `packaging/msix/` | Installer sources |
 | `benches/`, `benchmarks/` | Benchmarks and recorded results |
+
+### App
+
+`App` (`src/app/mod.rs`) ties the window to components that own their state and can be tested
+without a window:
+
+| Field | Component | Owns |
+|---|---|---|
+| `ws` | `workspace::Workspace` | Open documents, highlighters, document ids, closed-tab history; where new and opened documents go |
+| `look` | `look::Appearance` | Palette, fonts, zoom, the Windows accessibility settings (contrast theme, text size, caret width) |
+| `persist` | `persistence::Persistence` | The persistence thread, its events, what a checkpoint sends, the session flags |
+| `caret` | `caret_blink::CaretBlink` | Caret blinking rules |
+| `uia` | `a11y::UiaState` | State shared with the UI Automation providers, painted fields and status items |
+| `find`, `compare`, `preview`, `keys`, `work` | their modules | Find bar, comparison, Markdown preview, shortcuts editor, background jobs |
+
+The `impl App` blocks are split by concern: `commands/` (one file per command area, routed by
+`Command::area()`), `input/` (hit testing, mouse, keyboard, characters and IME), `paint/`
+(layout, tabs, editor, scroll bars, bars, comparison), `a11y/` (snapshot, actions, queries),
+`files.rs`, `documents.rs`, `session.rs`, `appearance.rs`, `menu_state.rs`.
+
+### Rules
+
+- At most **400 lines per `.rs` file** (`src`, `shell/src` and `tests`), and **no test modules
+  in the sources**: tests live in `tests/`. `scripts\check-structure.ps1` checks both, in CI.
+- A new command: add it to the table in `src/shortcuts/mod.rs` (its id prefix gives its area),
+  then handle it in the area's file under `src/app/commands/`.
+- New state goes into the component that owns it, or a new component with its own tests,
+  rather than another `App` field.
+- Large test files become directory tests: `tests/<name>/main.rs` with the shared helpers and
+  one module per topic (still one test binary).
+- Coverage gates (below) hold for every commit.
 
 Runtime dependencies are limited to `ropey`, `regex`, `serde`, `serde_json`, `windows`,
 `windows-core` and `windows-numerics`. Do not add others.
@@ -50,9 +83,9 @@ Runtime dependencies are limited to `ropey`, `regex`, `serde`, `serde_json`, `wi
 ```powershell
 cargo test --release                                            # core and unit tests
 cargo test --release --features testkit -- --test-threads=1     # plus in-process UI tests
-cargo test --release -p lightpad_shell                         # Explorer command DLL
+cargo test --release -p lightpad_shell --features testkit       # Explorer command DLL
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts\e2e.ps1
-cargo clippy --workspace --all-targets --features lightpad/testkit -- -D warnings
+cargo clippy --workspace --all-targets --features lightpad/testkit,lightpad_shell/testkit -- -D warnings
 ```
 
 - UI tests (`tests/ui_*.rs`) drive a hidden window through `testkit::TestApp`. Dialogs, message
@@ -70,13 +103,14 @@ cargo clippy --workspace --all-targets --features lightpad/testkit -- -D warning
   interactive desktop session (windows must be created and shown), so on CI it runs on a
   Windows runner with a logged-on desktop; the in-process UI tests work in any session.
 - `LIGHTPAD_FRAME_DUMP=<folder>` makes rendering tests write the frames they compare.
-- `tests\a11y.rs`: palette contrast (4.5:1 text, 3:1 controls), the UI Automation text units,
+- `tests\a11y\`: palette contrast (4.5:1 text, 3:1 controls), the UI Automation text units,
   and the UIA tree and patterns called in-process. UI code that adds or changes a control must
-  also add it to `App::a11y_snapshot` (`src\app\a11y.rs`).
+  also add it to `App::a11y_snapshot` (`src\app\a11y\snapshot.rs`).
 
 ## Coverage
 
-Gates: **100 % of lines in every core module** and **at least 97 % overall**; see
+Gates: **100 % of lines in every core module**, **at least 95 % in every other file** and **at
+least 97 % overall**; see
 [COVERAGE.md](COVERAGE.md).
 
 ```powershell
@@ -97,7 +131,7 @@ Results are kept in `benchmarks/`; see [benchmarks/README.md](../benchmarks/READ
 
 ## Shortcuts documentation
 
-`docs/SHORTCUTS.md` is generated from the command table in `src/shortcuts.rs`:
+`docs/SHORTCUTS.md` is generated from the command table in `src/shortcuts/mod.rs`:
 
 ```powershell
 cargo run --example shortcuts_doc            # rewrite

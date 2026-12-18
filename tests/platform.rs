@@ -61,3 +61,28 @@ fn program_failures_are_reported() {
     assert!(t.elapsed().as_secs() < 5);
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn programs_are_found_by_path_with_or_without_pathext() {
+    use lightpad::platform::find_in_path;
+    let d = temp_dir("find");
+    let cmd = script(&d, "tool.cmd", "@echo off\r\n");
+    let path = Some(d.clone().into_os_string());
+    // Without PATHEXT the default extensions apply.
+    assert_eq!(find_in_path("tool", path.clone(), None), Some(cmd.clone()));
+    // A name with an extension, and a path given in full.
+    assert_eq!(find_in_path("tool.cmd", path.clone(), None), Some(cmd.clone()));
+    assert_eq!(find_in_path(cmd.to_str().unwrap(), None, None), Some(cmd.clone()));
+    assert_eq!(find_in_path(d.join("tool").to_str().unwrap(), None, None), Some(cmd));
+    assert_eq!(find_in_path("missing-tool", path, None), None);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn wide_strings_and_the_exe_path() {
+    use lightpad::platform::{exe_path, from_wide, wide_os};
+    let w = wide_os(std::ffi::OsStr::new("abc"));
+    assert_eq!(w, [97, 98, 99, 0]);
+    assert_eq!(from_wide(&w), "abc");
+    assert_eq!(exe_path(), std::env::current_exe().unwrap());
+}

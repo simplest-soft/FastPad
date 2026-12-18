@@ -83,16 +83,16 @@ $WM_COMMAND = 0x0111
 $WM_CLOSE = 0x0010
 $WM_NULL = 0x0000
 
-# Menu ids are 1000 + the command's position in the table in src\shortcuts.rs.
+# Menu ids are 1000 + the command's position in the table in src\shortcuts\mod.rs.
 $commandIds = @{}
 $inTable = $false
 $n = 0
-foreach ($line in [IO.File]::ReadAllLines((Join-Path $root 'src\shortcuts.rs'))) {
+foreach ($line in [IO.File]::ReadAllLines((Join-Path $root 'src\shortcuts\mod.rs'))) {
     if ($line -match '^commands!\s*\{') { $inTable = $true; continue }
     if ($inTable -and $line -match '^\}') { break }
     if ($inTable -and $line -match '^\s+\w+\s*=>\s*"([^"]+)"') { $commandIds[$Matches[1]] = 1000 + $n; $n++ }
 }
-if ($commandIds.Count -lt 20) { throw 'Could not read the command table from src\shortcuts.rs' }
+if ($commandIds.Count -lt 20) { throw 'Could not read the command table from src\shortcuts\mod.rs' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('lightpad-e2e-' + [Guid]::NewGuid().ToString('N'))
 $data = Join-Path $work 'data'

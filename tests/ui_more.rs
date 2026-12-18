@@ -33,7 +33,7 @@ fn very_long_lines_with_and_without_wrap() {
         // Clicks on the long line land inside it.
         t.with(|a| {
             let r = a.geom.text;
-            let lh = a.fonts.m.line_h;
+            let lh = a.look.fonts.m.line_h;
             a.mouse.last_click = None;
             a.on_mouse_down(Button::Left, r.l + 100.0, r.t + lh * 1.5, false, false, false);
             a.on_mouse_up(Button::Left, r.l + 100.0, r.t + lh * 1.5);
@@ -90,7 +90,7 @@ fn conversions_from_selections_and_unknown_sources() {
         t.wait_work(10);
     }
     assert_eq!(t.tab_count(), 4);
-    let texts: Vec<String> = (0..4).map(|i| t.with(|a| a.docs.as_slice()[i].editor.text())).collect();
+    let texts: Vec<String> = (0..4).map(|i| t.with(|a| a.ws.docs.as_slice()[i].editor.text())).collect();
     // Only the selected "a: 1" was converted.
     assert!(texts.contains(&"{\n    \"a\": 1\n}\n".to_string()), "{texts:?}");
     assert!(texts.contains(&"a\n1\n".to_string()), "{texts:?}");
@@ -149,4 +149,19 @@ fn background_search_stops_at_the_limit() {
         }
         _ => panic!("expected matches"),
     }
+}
+
+#[test]
+fn long_lines_scrolled_past_their_end_draw_nothing() {
+    let n = lightpad::ui::editor_view::LONG_LINE + 100;
+    let t = TestApp::new();
+    t.set_text(&format!("{}\n{}\n", "a".repeat(n), "b".repeat(n * 3)));
+    t.render();
+    // Scrolled beyond the end of the first line, inside the second.
+    t.with(|a| {
+        a.doc_mut().view.scroll_x = (n * 2) as f32 * a.look.fonts.m.char_w;
+        a.invalidate();
+    });
+    t.render();
+    t.with(|a| assert!(a.doc().view.scroll_x > 0.0));
 }

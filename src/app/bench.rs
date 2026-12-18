@@ -91,10 +91,10 @@ impl App {
         for n in 0..5000 {
             body.push_str(&format!("fn line_{n}(x: u32) -> u32 {{ x * {n} + 1 }} // a comment with some words\r\n"));
         }
-        self.docs.get_mut(i).unwrap().editor.insert(&body);
-        self.docs.get_mut(i).unwrap().language = Some("rust".into());
+        self.ws.docs.get_mut(i).unwrap().editor.insert(&body);
+        self.ws.docs.get_mut(i).unwrap().language = Some("rust".into());
         self.ensure_highlighter(i);
-        self.docs.get_mut(i).unwrap().editor.set_caret(0);
+        self.ws.docs.get_mut(i).unwrap().editor.set_caret(0);
         self.after_edit();
         self.render();
         let text = "let value = compute(alpha, beta) + 42; ";
@@ -117,16 +117,14 @@ impl App {
         // Recovery: the document's first checkpoint is a full snapshot; later ones append the
         // edits to the journal (the regular case, measured after typing a few more keys).
         let checkpoint = |a: &mut App| -> (f64, f64) {
-            a.last_checkpoint_us = 0;
+            a.persist.last_checkpoint_us = 0;
             let t = Instant::now();
             a.checkpoint_all();
             let ui_ms = t.elapsed().as_secs_f64() * 1000.0;
-            if let Some(p) = &a.persister {
-                p.flush();
-            }
+            a.persist.flush();
             let flush_ms = t.elapsed().as_secs_f64() * 1000.0;
             a.handle_persist_events();
-            (if a.last_checkpoint_us > 0 { a.last_checkpoint_us as f64 / 1000.0 } else { flush_ms }, ui_ms)
+            (if a.persist.last_checkpoint_us > 0 { a.persist.last_checkpoint_us as f64 / 1000.0 } else { flush_ms }, ui_ms)
         };
         let (snapshot_ms, _) = checkpoint(self);
         for c in "abc".encode_utf16() {
@@ -200,8 +198,8 @@ impl App {
             let _ = std::fs::write(out, json);
         }
         // Leave nothing behind: the bench tab is discarded.
-        let a = self.docs.active();
-        let d = self.docs.get_mut(a).unwrap();
+        let a = self.ws.docs.active();
+        let d = self.ws.docs.get_mut(a).unwrap();
         d.saved_state = d.editor.state_id();
         self.bench.phase = 2;
         unsafe {

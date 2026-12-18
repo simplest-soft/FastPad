@@ -15,7 +15,8 @@
 
   Gates (keep in sync with docs\COVERAGE.md):
     - every file of a core module: 100 % of lines
-    - all of src\ together (excluding testkit.rs): at least 97 % of lines
+    - every other file (excluding src\testkit\): at least 95 % of lines
+    - all of src\ together (excluding src\testkit\): at least 97 % of lines
 #>
 [CmdletBinding()]
 param(
@@ -32,11 +33,12 @@ Set-StrictMode -Version 2
 
 $CoreModules = @(
     'src\editor\', 'src\convert\', 'src\syntax\', 'src\storage\',
-    'src\diff.rs', 'src\encoding.rs', 'src\recovery.rs', 'src\session.rs', 'src\search.rs',
-    'src\config.rs', 'src\shortcuts.rs', 'src\format.rs', 'src\markdown.rs', 'src\document.rs',
-    'src\tabs.rs', 'src\app\logic.rs'
+    'src\diff.rs', 'src\encoding\', 'src\recovery.rs', 'src\session.rs', 'src\search.rs',
+    'src\config\', 'src\shortcuts\', 'src\format\', 'src\markdown\', 'src\document.rs',
+    'src\tabs.rs', 'src\app\logic\'
 )
 $CoreGate = 100.0
+$FileGate = 95.0
 $OverallGate = 97.0
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -63,7 +65,7 @@ $flags = @(
 $env:RUSTFLAGS = $flags -join ' '
 $env:CARGO_TARGET_DIR = $target
 $env:LLVM_PROFILE_FILE = Join-Path $prof 'lt-%p-%m.profraw'
-$testArgs = @("+$toolchain", 'test', '--release', '--workspace', '--features', 'lightpad/testkit')
+$testArgs = @("+$toolchain", 'test', '--release', '--workspace', '--features', 'lightpad/testkit,lightpad_shell/testkit')
 
 Push-Location $root
 try {
@@ -78,7 +80,7 @@ try {
 
     # Every instrumented test binary of both passes.
     $objects = New-Object System.Collections.Generic.List[string]
-    foreach ($extra in @(, @('--workspace', '--features', 'lightpad/testkit'))) {
+    foreach ($extra in @(, @('--workspace', '--features', 'lightpad/testkit,lightpad_shell/testkit'))) {
         # cargo's progress goes to stderr: in Windows PowerShell 5.1 a redirected native stderr
         # line is an error record, fatal under 'Stop'.
         $ErrorActionPreference = 'Continue'
@@ -107,7 +109,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata failed' }
 
     $objArgs = @($objects[0]) + @($objects | Select-Object -Skip 1 | ForEach-Object { @('-object', $_) })
-    $ignore = '([\\/]\.cargo[\\/]|[\\/]rustc[\\/]|[\\/]\.rustup[\\/]|[\\/]tests[\\/]|[\\/]benches[\\/]|[\\/]examples[\\/]|[\\/]build[\\/]|build\.rs|testkit\.rs|[\\/]target[\\/])'
+    $ignore = '([\\/]\.cargo[\\/]|[\\/]rustc[\\/]|[\\/]\.rustup[\\/]|[\\/]tests[\\/]|[\\/]benches[\\/]|[\\/]examples[\\/]|[\\/]build[\\/]|build\.rs|[\\/]testkit[\\/]|[\\/]target[\\/])'
     if ($Export) {
         & (Join-Path $llvmBin 'llvm-cov.exe') export @objArgs "-instr-profile=$data" "-ignore-filename-regex=$ignore" | Set-Content -Encoding ascii $Export
         return
@@ -178,12 +180,9 @@ try {
     [void]$sb.AppendLine(('{0,-34} {1,7} {2,7} {3,8}  {4}' -f 'file', 'lines', 'covered', 'percent', 'gate'))
     $failed = @()
     foreach ($r in $rows) {
-        $gate = if ($r.core) { $CoreGate } else { $null }
-        $mark = ''
-        if ($null -ne $gate) {
-            $mark = "core $gate%"
-            if ($r.percent -lt $gate) { $mark += '  FAIL'; $failed += "$($r.file): $($r.percent)% < $gate%" }
-        }
+        $gate = if ($r.core) { $CoreGate } else { $FileGate }
+        $mark = if ($r.core) { "core $gate%" } else { "file $gate%" }
+        if ($r.percent -lt $gate) { $mark += '  FAIL'; $failed += "$($r.file): $($r.percent)% < $gate%" }
         [void]$sb.AppendLine(('{0,-34} {1,7} {2,7} {3,7}%  {4}' -f $r.file, $r.lines, $r.covered, $r.percent, $mark))
     }
     [void]$sb.AppendLine(('{0,-34} {1,7} {2,7} {3,7}%  overall {4}%' -f 'TOTAL', $total, $covered, $overall, $OverallGate))
@@ -191,7 +190,7 @@ try {
     $text = $sb.ToString()
     Write-Host $text
     [IO.File]::WriteAllText((Join-Path $target 'summary.txt'), $text)
-    $summary = [ordered]@{ date = (Get-Date).ToString('yyyy-MM-dd'); toolchain = $toolchain; overall = $overall; gates = [ordered]@{ core = $CoreGate; overall = $OverallGate }; failures = $failed; files = $rows }
+    $summary = [ordered]@{ date = (Get-Date).ToString('yyyy-MM-dd'); toolchain = $toolchain; overall = $overall; gates = [ordered]@{ core = $CoreGate; file = $FileGate; overall = $OverallGate }; failures = $failed; files = $rows }
     [IO.File]::WriteAllText((Join-Path $target 'summary.json'), ($summary | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
 
     if ($failed.Count -gt 0) {

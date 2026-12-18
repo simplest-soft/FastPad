@@ -15,7 +15,7 @@ pub const COMPARE_ORDER: [CompareButton; 6] =
 impl App {
     /// Items of the tab strip: each tab, then New tab, then the preview toggle when shown.
     pub fn tab_strip_len(&self) -> usize {
-        self.docs.len() + 1 + usize::from(self.geom.preview_button.is_some())
+        self.ws.docs.len() + 1 + usize::from(self.geom.preview_button.is_some())
     }
 
     /// Clickable status-bar items, left to right.
@@ -29,8 +29,8 @@ impl App {
     pub fn chrome_focus_rect(&self) -> Option<RectF> {
         let g = &self.geom;
         match self.focus {
-            Focus::TabStrip(i) if i < self.docs.len() => g.tabs.get(i).map(|t| RectF::new(t.x, g.tab_bar.t + 4.0, t.x + t.w - 1.0, g.tab_bar.b)),
-            Focus::TabStrip(i) if i == self.docs.len() => Some(g.new_tab),
+            Focus::TabStrip(i) if i < self.ws.docs.len() => g.tabs.get(i).map(|t| RectF::new(t.x, g.tab_bar.t + 4.0, t.x + t.w - 1.0, g.tab_bar.b)),
+            Focus::TabStrip(i) if i == self.ws.docs.len() => Some(g.new_tab),
             Focus::TabStrip(_) => g.preview_button,
             Focus::Status(k) => g.status_hits.iter().find(|(_, x)| *x == k).map(|(r, _)| *r),
             Focus::CompareButton(b) => self.compare.as_ref()?.hits.iter().find(|(_, x)| *x == b).map(|(r, _)| *r),
@@ -97,7 +97,7 @@ impl App {
 
     fn tab_strip_key(&mut self, i: usize, k: VIRTUAL_KEY, shift: bool) -> bool {
         let n = self.tab_strip_len();
-        let docs = self.docs.len();
+        let docs = self.ws.docs.len();
         let to = match k {
             VK_LEFT | VK_UP => Some((i + n - 1) % n),
             VK_RIGHT | VK_DOWN => Some((i + 1) % n),
@@ -192,7 +192,7 @@ impl App {
                 r.push(Focus::Preview);
             }
         }
-        r.push(Focus::TabStrip(self.docs.active()));
+        r.push(Focus::TabStrip(self.ws.docs.active()));
         if self.geom.status.is_some()
             && let Some(&k) = self.status_targets().first()
         {

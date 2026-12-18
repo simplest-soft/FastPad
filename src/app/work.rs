@@ -211,7 +211,7 @@ impl App {
                 WorkResult::Converted { title, result, lang } => match result {
                     Ok((text, warnings)) => {
                         let i = self.new_tab();
-                        let d = self.docs.get_mut(i).unwrap();
+                        let d = self.ws.docs.get_mut(i).unwrap();
                         d.editor.insert(&text);
                         d.editor.set_caret(0);
                         d.language = Some(lang.id().to_string());
@@ -234,8 +234,8 @@ impl App {
     }
 
     fn apply_format(&mut self, doc: u64, version: u64, range: Range<usize>, result: Result<String, String>) {
-        let Some(i) = self.docs.position(|d| d.id == doc) else { return };
-        let d = &self.docs.as_slice()[i];
+        let Some(i) = self.ws.docs.position(|d| d.id == doc) else { return };
+        let d = &self.ws.docs.as_slice()[i];
         if d.editor.version != version {
             self.set_status("The document changed while formatting; formatting was cancelled.");
             return;
@@ -248,8 +248,8 @@ impl App {
             Ok(new_text) => {
                 // Keep the line endings the text already uses.
                 let eol = d.editor.first_line_ending().unwrap_or(d.line_ending.as_str());
-                let applied = apply_line_changes(&mut self.docs.get_mut(i).unwrap().editor, range, &new_text, eol);
-                if i == self.docs.active() {
+                let applied = apply_line_changes(&mut self.ws.docs.get_mut(i).unwrap().editor, range, &new_text, eol);
+                if i == self.ws.docs.active() {
                     if applied {
                         self.after_edit();
                         self.set_status("Formatted.");

@@ -40,9 +40,11 @@ pub fn data_dir() -> (PathBuf, DataDirSource) {
     resolve_data_dir(std::env::var_os(DATA_DIR_ENV), exe_dir, std::env::var_os("APPDATA"))
 }
 
-static CRC_TABLE: [[u32; 256]; 8] = make_crc_tables();
+/// CRC-32 (IEEE) lookup tables for slicing-by-8.
+pub static CRC_TABLE: [[u32; 256]; 8] = make_crc_tables();
 
-const fn make_crc_tables() -> [[u32; 256]; 8] {
+/// Builds [`CRC_TABLE`] (at compile time).
+pub const fn make_crc_tables() -> [[u32; 256]; 8] {
     let mut t = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
@@ -247,15 +249,5 @@ impl FileStamp {
         let m = fs::metadata(path).ok()?;
         let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
         Some(FileStamp { size: m.len(), mtime })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// The tables are built by the compiler; build them again at run time to check them.
-    #[test]
-    fn crc_tables_match_a_run_time_build() {
-        let t = std::hint::black_box(super::make_crc_tables)();
-        assert_eq!(t, super::CRC_TABLE);
     }
 }

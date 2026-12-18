@@ -128,7 +128,7 @@ fn find_bar_option_keys_enter_and_tab() {
         a.focused = true;
         a.render();
     });
-    let (r, accent) = t.with(|a| (a.find.hits.iter().find(|(_, b)| *b == FindButton::Close).unwrap().0, a.pal.accent));
+    let (r, accent) = t.with(|a| (a.find.hits.iter().find(|(_, b)| *b == FindButton::Close).unwrap().0, a.look.pal.accent));
     assert_eq!(t.pixel(r.l + 0.5, r.t + r.h() / 2.0), Some(accent));
     // Without the replace row, its controls leave the Tab order.
     t.with(|a| a.find.replace = false);
@@ -216,10 +216,10 @@ fn find_in_all_tabs_wraps_around_to_the_starting_tab() {
     t.exec(Command::FindInTabs);
     t.with(|a| a.find.find.set_text("needle"));
     t.exec(Command::FindNext);
-    t.with(|a| assert_eq!((a.docs.active(), a.doc().editor.primary()), (0, Selection::new(0, 6))));
+    t.with(|a| assert_eq!((a.ws.docs.active(), a.doc().editor.primary()), (0, Selection::new(0, 6))));
     t.set_caret(8);
     t.exec(Command::FindPrev);
-    t.with(|a| assert_eq!((a.docs.active(), a.doc().editor.primary()), (0, Selection::new(0, 6))));
+    t.with(|a| assert_eq!((a.ws.docs.active(), a.doc().editor.primary()), (0, Selection::new(0, 6))));
 }
 
 #[test]

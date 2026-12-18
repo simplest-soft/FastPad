@@ -92,7 +92,7 @@ fn reopening_closed_tabs() {
     let n = t.tab_count();
     t.exec(Command::ReopenClosed);
     assert_eq!(t.tab_count(), n);
-    assert!(t.titles()[t.with(|a| a.docs.active())].contains("r.txt"));
+    assert!(t.titles()[t.with(|a| a.ws.docs.active())].contains("r.txt"));
 }
 
 /// Restores the clipboard text a test replaced.

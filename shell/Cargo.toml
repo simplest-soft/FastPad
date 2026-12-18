@@ -28,3 +28,11 @@ features = [
 # const (a false positive). Remove once a fixed clippy is in use.
 [lints.clippy]
 missing_const_for_thread_local = "allow"
+
+[features]
+# Test-only seam: Invoke records command lines instead of starting the editor.
+testkit = []
+
+[[test]]
+name = "command"
+required-features = ["testkit"]

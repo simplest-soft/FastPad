@@ -137,3 +137,43 @@ required-features = ["testkit"]
 [[test]]
 name = "ui_keys"
 required-features = ["testkit"]
+
+[[test]]
+name = "ui_compare"
+required-features = ["testkit"]
+
+[[test]]
+name = "gfx_surface"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_window_system"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_mouse_drag"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_app_state"
+required-features = ["testkit"]
+
+[[test]]
+name = "command_areas"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_app_paths"
+required-features = ["testkit"]
+
+[[test]]
+name = "a11y_tree_walk"
+required-features = ["testkit"]
+
+[[test]]
+name = "a11y_stale_actions"
+required-features = ["testkit"]
+
+[[test]]
+name = "ui_keys_edges"
+required-features = ["testkit"]
