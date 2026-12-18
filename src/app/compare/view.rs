@@ -15,32 +15,10 @@ impl App {
     /// Ctrl+D: choose what to compare.
     pub fn compare_prompt(&mut self) {
         let cur = self.ws.docs.active();
-        let mut labels = Vec::new();
-        let mut targets = Vec::new();
-        for (i, d) in self.ws.docs.iter().enumerate() {
-            if i != cur {
-                labels.push(format!("Compare with {}", d.title()));
-                targets.push(i);
-            }
-        }
+        let others: Vec<usize> = (0..self.ws.docs.len()).filter(|&i| i != cur).collect();
+        let labels: Vec<String> = others.iter().map(|&i| format!("Compare with {}", self.ws.docs.as_slice()[i].title())).collect();
         let menu = crate::ui::menu::build_list_popup(&labels, MENU_TAB_BASE);
-        unsafe {
-            use crate::platform::wide;
-            use windows::Win32::UI::WindowsAndMessaging::*;
-            use windows::core::PCWSTR;
-            if !labels.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            let w = wide("Compare with File...");
-            let _ = AppendMenuW(menu, MF_STRING, MENU_FILE as usize, PCWSTR(w.as_ptr()));
-            let w = wide("Compare Two Files...");
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TWO_FILES as usize, PCWSTR(w.as_ptr()));
-            let sels = self.doc().editor.selections().iter().filter(|s| !s.is_empty()).count();
-            if sels == 2 {
-                let w = wide("Compare the Two Selections");
-                let _ = AppendMenuW(menu, MF_STRING, MENU_TWO_SELECTIONS as usize, PCWSTR(w.as_ptr()));
-            }
-        }
+        self.append_compare_choices(menu, !labels.is_empty());
         let (x, y) = self.popup_point();
         let id = platform::track_popup(self.hwnd, menu, x, y);
         unsafe {
@@ -48,51 +26,81 @@ impl App {
         }
         match id {
             0 => {}
-            MENU_FILE => {
-                let files = platform::open_files_dialog(self.hwnd, None);
-                if let Some(f) = files.first() {
-                    let l = self.side_for_doc(cur, true);
-                    match side_for_file(f) {
-                        Ok(r) => self.start_compare(l, r),
-                        Err(e) => platform::error_box(self.hwnd, &e),
-                    }
-                }
-            }
-            MENU_TWO_FILES => {
-                let files = platform::open_files_dialog(self.hwnd, None);
-                if files.len() == 2 {
-                    match (side_for_file(&files[0]), side_for_file(&files[1])) {
-                        (Ok(l), Ok(r)) => self.start_compare(l, r),
-                        (Err(e), _) | (_, Err(e)) => platform::error_box(self.hwnd, &e),
-                    }
-                } else if !files.is_empty() {
-                    platform::error_box(self.hwnd, "Select exactly two files.");
-                }
-            }
-            MENU_TWO_SELECTIONS => {
-                let d = self.doc();
-                let s: Vec<_> = d.editor.selections().iter().filter(|s| !s.is_empty()).copied().collect();
-                let side = |k: usize| Side {
-                    title: format!("{} (selection {})", d.title(), k + 1),
-                    doc: Some(d.id),
-                    range: Some(s[k].range()),
-                    path: d.path.clone(),
-                    text: d.editor.rope.slice(s[k].range()).to_string(),
-                };
-                let (l, r) = (side(0), side(1));
-                self.start_compare(l, r);
-            }
+            MENU_FILE => self.compare_with_file(cur),
+            MENU_TWO_FILES => self.compare_two_files(),
+            MENU_TWO_SELECTIONS => self.compare_two_selections(),
             id if id >= MENU_TAB_BASE => {
-                let Some(&other) = targets.get((id - MENU_TAB_BASE) as usize) else { return };
-                self.ensure_loaded(other);
-                // Selections in both tabs compare the selections.
-                let both_sel = self.ws.docs.as_slice()[cur].editor.has_selection() && self.ws.docs.as_slice()[other].editor.has_selection();
-                let l = self.side_for_doc(cur, !both_sel);
-                let r = self.side_for_doc(other, !both_sel);
-                self.start_compare(l, r);
+                if let Some(&other) = others.get((id - MENU_TAB_BASE) as usize) {
+                    self.compare_tabs(cur, other);
+                }
             }
             _ => {}
         }
+    }
+
+    /// The file choices after the tabs, and the two selections when there are exactly two.
+    fn append_compare_choices(&self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, after_tabs: bool) {
+        use crate::platform::wide;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::PCWSTR;
+        let two_selections = self.doc().editor.selections().iter().filter(|s| !s.is_empty()).count() == 2;
+        let items =
+            [("Compare with File...", MENU_FILE, true), ("Compare Two Files...", MENU_TWO_FILES, true), ("Compare the Two Selections", MENU_TWO_SELECTIONS, two_selections)];
+        unsafe {
+            if after_tabs {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            for (label, id, _) in items.into_iter().filter(|item| item.2) {
+                let w = wide(label);
+                let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+
+    fn compare_with_file(&mut self, cur: usize) {
+        let files = platform::open_files_dialog(self.hwnd, None);
+        let Some(f) = files.first() else { return };
+        let l = self.side_for_doc(cur, true);
+        match side_for_file(f) {
+            Ok(r) => self.start_compare(l, r),
+            Err(e) => platform::error_box(self.hwnd, &e),
+        }
+    }
+
+    fn compare_two_files(&mut self) {
+        let files = platform::open_files_dialog(self.hwnd, None);
+        if files.len() == 2 {
+            match (side_for_file(&files[0]), side_for_file(&files[1])) {
+                (Ok(l), Ok(r)) => self.start_compare(l, r),
+                (Err(e), _) | (_, Err(e)) => platform::error_box(self.hwnd, &e),
+            }
+        } else if !files.is_empty() {
+            platform::error_box(self.hwnd, "Select exactly two files.");
+        }
+    }
+
+    fn compare_two_selections(&mut self) {
+        let d = self.doc();
+        let sels: Vec<_> = d.editor.selections().iter().filter(|s| !s.is_empty()).copied().collect();
+        let side = |k: usize| Side {
+            title: format!("{} (selection {})", d.title(), k + 1),
+            doc: Some(d.id),
+            range: Some(sels[k].range()),
+            path: d.path.clone(),
+            text: d.editor.rope.slice(sels[k].range()).to_string(),
+        };
+        let (l, r) = (side(0), side(1));
+        self.start_compare(l, r);
+    }
+
+    /// Compares two tabs; selections in both tabs compare the selections.
+    fn compare_tabs(&mut self, cur: usize, other: usize) {
+        self.ensure_loaded(other);
+        let docs = self.ws.docs.as_slice();
+        let both_selected = docs[cur].editor.has_selection() && docs[other].editor.has_selection();
+        let l = self.side_for_doc(cur, !both_selected);
+        let r = self.side_for_doc(other, !both_selected);
+        self.start_compare(l, r);
     }
 
     fn side_for_doc(&self, i: usize, whole: bool) -> Side {

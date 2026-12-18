@@ -110,14 +110,7 @@ pub fn save_file_dialog(hwnd: HWND, suggested: &str, initial_dir: Option<&Path>)
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn file_dialog(hwnd: HWND, suggested: Option<&str>, initial_dir: Option<&Path>, save: bool) -> Option<Vec<PathBuf>> {
     use windows::Win32::UI::Controls::Dialogs::*;
-    let mut filter: Vec<u16> = Vec::new();
-    for (d, p) in FILE_FILTERS {
-        filter.extend(d.encode_utf16());
-        filter.push(0);
-        filter.extend(p.encode_utf16());
-        filter.push(0);
-    }
-    filter.push(0);
+    let filter = filter_list();
     let mut buf = vec![0u16; 65536];
     if let Some(s) = suggested {
         for (i, c) in s.encode_utf16().take(buf.len() - 1).enumerate() {
@@ -139,7 +132,28 @@ fn file_dialog(hwnd: HWND, suggested: Option<&str>, initial_dir: Option<&Path>, 
     if !ok {
         return None;
     }
-    // Multi-select: "dir\0file1\0file2\0\0"; single: "path\0".
+    Some(chosen_paths(&buf))
+}
+
+/// The file type filter: "description\0pattern\0" pairs, ending with an empty string.
+#[cfg_attr(feature = "testkit", allow(dead_code))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn filter_list() -> Vec<u16> {
+    let mut filter: Vec<u16> = Vec::new();
+    for (d, p) in FILE_FILTERS {
+        filter.extend(d.encode_utf16());
+        filter.push(0);
+        filter.extend(p.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+    filter
+}
+
+/// The paths in the dialog's buffer. Multi-select: "dir\0file1\0file2\0\0"; single: "path\0".
+#[cfg_attr(feature = "testkit", allow(dead_code))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn chosen_paths(buf: &[u16]) -> Vec<PathBuf> {
     let mut parts = Vec::new();
     let mut start = 0;
     for i in 0..buf.len() {
@@ -152,10 +166,10 @@ fn file_dialog(hwnd: HWND, suggested: Option<&str>, initial_dir: Option<&Path>, 
         }
     }
     if parts.len() <= 1 {
-        return Some(parts.into_iter().map(PathBuf::from).collect());
+        return parts.into_iter().map(PathBuf::from).collect();
     }
     let dir = PathBuf::from(&parts[0]);
-    Some(parts[1..].iter().map(|f| dir.join(f)).collect())
+    parts[1..].iter().map(|f| dir.join(f)).collect()
 }
 
 /// Font chooser; returns (family, size in points).

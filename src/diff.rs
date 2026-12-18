@@ -83,61 +83,108 @@ fn rec<T: PartialEq>(a: &[T], b: &[T], ao: usize, bo: usize, out: &mut Vec<Match
 /// Finds the middle snake of an optimal path: returns (x, y, u, v), the snake from (x, y) to
 /// (u, v). Both inputs are non-empty and share no common prefix or suffix.
 fn middle_snake<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> (usize, usize, usize, usize) {
-    let n = a.len() as isize;
-    let m = b.len() as isize;
-    let delta = n - m;
-    let odd = delta & 1 != 0;
-    let max = (n + m + 1) / 2;
-    let off = max + 1;
-    let size = (2 * max + 3) as usize;
-    let mut vf = vec![0isize; size];
-    let mut vb = vec![0isize; size];
-    let ix = |k: isize| (k + off) as usize;
+    let mut s = SnakeSearch::new(a, b);
     // Myers: the paths always meet by d = max, so the loop always returns.
     let mut d = 0isize;
     loop {
-        // Forward.
-        let mut k = -d;
-        while k <= d {
-            let mut x = if k == -d || (k != d && vf[ix(k - 1)] < vf[ix(k + 1)]) { vf[ix(k + 1)] } else { vf[ix(k - 1)] + 1 };
-            let mut y = x - k;
-            let (x0, y0) = (x, y);
-            while x < n && y < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            vf[ix(k)] = x;
-            let kr = delta - k;
-            if odd && kr > -d && kr < d && vf[ix(k)] + vb[ix(kr)] >= n {
-                return (x0 as usize, y0 as usize, x as usize, y as usize);
-            }
-            k += 2;
+        if let Some(snake) = s.forward(d) {
+            return snake;
         }
-        // Backward (forward search on the reversed sequences).
-        let mut k = -d;
-        while k <= d {
-            let mut x = if k == -d || (k != d && vb[ix(k - 1)] < vb[ix(k + 1)]) { vb[ix(k + 1)] } else { vb[ix(k - 1)] + 1 };
-            let mut y = x - k;
-            let (x0, y0) = (x, y);
-            while x < n && y < m && a[(n - 1 - x) as usize] == b[(m - 1 - y) as usize] {
-                x += 1;
-                y += 1;
-            }
-            vb[ix(k)] = x;
-            let kf = delta - k;
-            if !odd && kf >= -d && kf <= d && vb[ix(k)] + vf[ix(kf)] >= n {
-                return ((n - x) as usize, (m - y) as usize, (n - x0) as usize, (m - y0) as usize);
-            }
-            k += 2;
+        if let Some(snake) = s.backward(d) {
+            return snake;
         }
         // Give up minimality: split at the furthest forward point.
         if d as usize >= limit
-            && let Some((x, y)) = furthest_forward(&vf, d, off, n, m)
+            && let Some((x, y)) = furthest_forward(&s.vf, d, s.off, s.n, s.m)
         {
             return (x, y, x, y);
         }
-        debug_assert!(d <= max, "middle snake not found");
+        debug_assert!(d <= s.max, "middle snake not found");
         d += 1;
+    }
+}
+
+/// Myers' search from both ends: `vf[k]` / `vb[k]` hold the furthest x reached on diagonal k
+/// forward and backward (on the reversed sequences).
+struct SnakeSearch<'a, T> {
+    a: &'a [T],
+    b: &'a [T],
+    n: isize,
+    m: isize,
+    delta: isize,
+    odd: bool,
+    max: isize,
+    off: isize,
+    vf: Vec<isize>,
+    vb: Vec<isize>,
+}
+
+impl<'a, T: PartialEq> SnakeSearch<'a, T> {
+    fn new(a: &'a [T], b: &'a [T]) -> Self {
+        let (n, m) = (a.len() as isize, b.len() as isize);
+        let delta = n - m;
+        let max = (n + m + 1) / 2;
+        let size = (2 * max + 3) as usize;
+        SnakeSearch { a, b, n, m, delta, odd: delta & 1 != 0, max, off: max + 1, vf: vec![0; size], vb: vec![0; size] }
+    }
+
+    #[inline]
+    fn ix(&self, k: isize) -> usize {
+        (k + self.off) as usize
+    }
+
+    /// The x a d-path reaches on diagonal k before following its snake.
+    #[inline]
+    fn start_x(&self, v: &[isize], k: isize, d: isize) -> isize {
+        if k == -d || (k != d && v[self.ix(k - 1)] < v[self.ix(k + 1)]) { v[self.ix(k + 1)] } else { v[self.ix(k - 1)] + 1 }
+    }
+
+    /// Extends the forward d-paths; with an odd delta, the snake where they overlap a backward
+    /// path.
+    fn forward(&mut self, d: isize) -> Option<(usize, usize, usize, usize)> {
+        let (n, m) = (self.n, self.m);
+        let mut k = -d;
+        while k <= d {
+            let mut x = self.start_x(&self.vf, k, d);
+            let mut y = x - k;
+            let (x0, y0) = (x, y);
+            while x < n && y < m && self.a[x as usize] == self.b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            let i = self.ix(k);
+            self.vf[i] = x;
+            let kr = self.delta - k;
+            if self.odd && kr > -d && kr < d && x + self.vb[self.ix(kr)] >= n {
+                return Some((x0 as usize, y0 as usize, x as usize, y as usize));
+            }
+            k += 2;
+        }
+        None
+    }
+
+    /// Extends the backward d-paths; with an even delta, the snake where they overlap a
+    /// forward path (in forward coordinates).
+    fn backward(&mut self, d: isize) -> Option<(usize, usize, usize, usize)> {
+        let (n, m) = (self.n, self.m);
+        let mut k = -d;
+        while k <= d {
+            let mut x = self.start_x(&self.vb, k, d);
+            let mut y = x - k;
+            let (x0, y0) = (x, y);
+            while x < n && y < m && self.a[(n - 1 - x) as usize] == self.b[(m - 1 - y) as usize] {
+                x += 1;
+                y += 1;
+            }
+            let i = self.ix(k);
+            self.vb[i] = x;
+            let kf = self.delta - k;
+            if !self.odd && kf >= -d && kf <= d && x + self.vf[self.ix(kf)] >= n {
+                return Some(((n - x) as usize, (m - y) as usize, (n - x0) as usize, (m - y0) as usize));
+            }
+            k += 2;
+        }
+        None
     }
 }
 

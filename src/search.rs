@@ -147,64 +147,81 @@ pub fn expand(caps: &Captures, t: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = t.chars().collect();
     let mut i = 0;
-    let group = |out: &mut String, name: &str| {
-        let m = match name.parse::<usize>() {
-            Ok(n) => caps.get(n),
-            Err(_) => caps.name(name),
-        };
-        if let Some(m) = m {
-            out.push_str(m.as_str());
-        }
-    };
     while i < chars.len() {
-        let c = chars[i];
-        if c == '$' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            if n == '$' {
-                out.push('$');
-                i += 2;
-                continue;
+        let piece = match chars[i] {
+            '$' => dollar_piece(&chars, i),
+            '\\' => backslash_piece(&chars, i),
+            _ => None,
+        };
+        match piece {
+            Some((Piece::Text(s), next)) => {
+                out.push_str(s);
+                i = next;
             }
-            if n == '{'
-                && let Some(end) = chars[i + 2..].iter().position(|&c| c == '}')
-            {
-                let name: String = chars[i + 2..i + 2 + end].iter().collect();
-                group(&mut out, &name);
-                i += 3 + end;
-                continue;
+            Some((Piece::Chars(cs), next)) => {
+                out.extend(cs);
+                i = next;
             }
-            if n.is_ascii_digit() {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_digit() && j - i <= 2 {
-                    j += 1;
+            Some((Piece::Group(name), next)) => {
+                let m = match name.parse::<usize>() {
+                    Ok(n) => caps.get(n),
+                    Err(_) => caps.name(&name),
+                };
+                if let Some(m) = m {
+                    out.push_str(m.as_str());
                 }
-                let name: String = chars[i + 1..j].iter().collect();
-                group(&mut out, &name);
-                i = j;
-                continue;
+                i = next;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
             }
         }
-        if c == '\\' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            match n {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                '\\' => out.push('\\'),
-                '$' => out.push('$'),
-                '0'..='9' => group(&mut out, &n.to_string()),
-                _ => {
-                    out.push('\\');
-                    out.push(n);
-                }
-            }
-            i += 2;
-            continue;
-        }
-        out.push(c);
-        i += 1;
     }
     out
+}
+
+/// A part of a replacement template.
+enum Piece<'a> {
+    Text(&'static str),
+    Chars(&'a [char]),
+    /// A capture group by number or name.
+    Group(String),
+}
+
+/// `$$`, `${name}` or `$1` / `$12` at `i`, and the index after it.
+fn dollar_piece(chars: &[char], i: usize) -> Option<(Piece<'_>, usize)> {
+    let n = *chars.get(i + 1)?;
+    if n == '$' {
+        return Some((Piece::Text("$"), i + 2));
+    }
+    if n == '{'
+        && let Some(end) = chars[i + 2..].iter().position(|&c| c == '}')
+    {
+        return Some((Piece::Group(chars[i + 2..i + 2 + end].iter().collect()), i + 3 + end));
+    }
+    if !n.is_ascii_digit() {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < chars.len() && chars[j].is_ascii_digit() && j - i <= 2 {
+        j += 1;
+    }
+    Some((Piece::Group(chars[i + 1..j].iter().collect()), j))
+}
+
+/// A backslash escape at `i` (an unknown one is kept as written), and the index after it.
+fn backslash_piece(chars: &[char], i: usize) -> Option<(Piece<'_>, usize)> {
+    let piece = match *chars.get(i + 1)? {
+        'n' => Piece::Text("\n"),
+        't' => Piece::Text("\t"),
+        'r' => Piece::Text("\r"),
+        '\\' => Piece::Text("\\"),
+        '$' => Piece::Text("$"),
+        n @ '0'..='9' => Piece::Group(n.to_string()),
+        _ => Piece::Chars(&chars[i..i + 2]),
+    };
+    Some((piece, i + 2))
 }
 
 /// Turns a regex compile error into one readable line.

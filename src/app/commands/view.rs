@@ -10,13 +10,7 @@ impl App {
     pub fn exec_view(&mut self, c: Command) {
         use Command::*;
         match c {
-            WordWrap => {
-                let d = self.doc_mut();
-                d.word_wrap = !d.word_wrap;
-                d.view.scroll_x = 0.0;
-                self.view.clear();
-                self.after_move();
-            }
+            WordWrap => self.toggle_word_wrap(),
             LineNumbers => {
                 self.settings.line_numbers = !self.settings.line_numbers;
                 self.invalidate();
@@ -29,39 +23,55 @@ impl App {
                 self.settings.show_status_bar = !self.settings.show_status_bar;
                 self.invalidate();
             }
-            ZoomIn | ZoomOut | ZoomReset => {
-                self.look.zoom = match c {
-                    ZoomIn => (self.look.zoom + 1.0).min(60.0),
-                    ZoomOut => (self.look.zoom - 1.0).max(-(self.settings.font_size - 4.0)),
-                    _ => 0.0,
-                };
-                self.rebuild_fonts();
-                self.set_status(format!("Zoom: {} pt", self.settings.font_size + self.look.zoom));
-            }
+            ZoomIn => self.set_zoom((self.look.zoom + 1.0).min(60.0)),
+            ZoomOut => self.set_zoom((self.look.zoom - 1.0).max(-(self.settings.font_size - 4.0))),
+            ZoomReset => self.set_zoom(0.0),
             MarkdownPreview => self.toggle_preview(),
-            ThemeLight | ThemeDark | ThemeSystem => {
-                self.settings.theme = match c {
-                    ThemeLight => Theme::Light,
-                    ThemeDark => Theme::Dark,
-                    _ => Theme::System,
-                };
-                self.apply_theme();
-                // Remembered for the next start.
-                let name = match self.settings.theme {
-                    Theme::Light => "light",
-                    Theme::Dark => "dark",
-                    Theme::System => "system",
-                };
-                self.save_setting("theme", serde_json::Value::from(name));
-            }
-            ChooseFont => {
-                if let Some((fam, size)) = platform::choose_font(self.hwnd, &self.settings.font_family, self.settings.font_size) {
-                    self.settings.font_family = fam;
-                    self.settings.font_size = size.clamp(6.0, 72.0);
-                    self.rebuild_fonts();
-                }
-            }
+            ThemeLight => self.set_theme(Theme::Light),
+            ThemeDark => self.set_theme(Theme::Dark),
+            ThemeSystem => self.set_theme(Theme::System),
+            ChooseFont => self.choose_font(),
             _ => {}
         }
+    }
+
+    /// Word wrap of the active document; wrapping starts at the left edge.
+    fn toggle_word_wrap(&mut self) {
+        let d = self.doc_mut();
+        d.word_wrap = !d.word_wrap;
+        d.view.scroll_x = 0.0;
+        self.view.clear();
+        self.after_move();
+    }
+
+    /// `zoom` points added to the font size.
+    fn set_zoom(&mut self, zoom: f32) {
+        self.look.zoom = zoom;
+        self.rebuild_fonts();
+        self.set_status(format!("Zoom: {} pt", self.settings.font_size + self.look.zoom));
+    }
+
+    /// Applies a theme and remembers it in settings.json for the next start.
+    fn set_theme(&mut self, theme: Theme) {
+        self.settings.theme = theme;
+        self.apply_theme();
+        self.save_setting("theme", serde_json::Value::from(theme_setting_name(theme)));
+    }
+
+    /// The font dialog; the chosen size is kept between 6 and 72 points.
+    fn choose_font(&mut self) {
+        if let Some((family, size)) = platform::choose_font(self.hwnd, &self.settings.font_family, self.settings.font_size) {
+            self.settings.font_family = family;
+            self.settings.font_size = size.clamp(6.0, 72.0);
+            self.rebuild_fonts();
+        }
+    }
+}
+
+fn theme_setting_name(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+        Theme::System => "system",
     }
 }

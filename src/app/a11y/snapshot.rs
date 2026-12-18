@@ -40,9 +40,30 @@ impl App {
     /// Describes the UI as it was just painted.
     pub fn a11y_snapshot(&self) -> Snapshot {
         let mut s = Snapshot { scale: self.scale, focus: self.a11y_focus(), ..Default::default() };
-        let g = &self.geom;
         s.nodes.push(Node::new(ROOT, ROOT, Role::Group, "Lightpad", RectF::new(0.0, 0.0, self.client.0, self.client.1)));
-        // Tabs.
+        self.a11y_tabs(&mut s);
+        if let Some(bar) = self.geom.find_bar {
+            self.a11y_find_bar(&mut s, bar);
+        }
+        if let Some(p) = &self.keys {
+            self.a11y_keys(&mut s, p);
+        } else if let Some(c) = &self.compare {
+            self.a11y_compare(&mut s, c);
+        } else {
+            self.a11y_editor(&mut s);
+            if let Some(r) = self.geom.preview {
+                self.a11y_preview(&mut s, r);
+            }
+        }
+        if let Some(r) = self.geom.status {
+            self.a11y_status(&mut s, r);
+        }
+        s
+    }
+
+    /// The tab list with a close button per tab, the new-tab button and the preview toggle.
+    fn a11y_tabs(&self, s: &mut Snapshot) {
+        let g = &self.geom;
         let mut list = Node::new(TAB_LIST, ROOT, Role::TabList, "Open documents", g.tab_bar);
         list.help = "Ctrl+Tab and Ctrl+Shift+Tab switch tabs.".into();
         s.nodes.push(list);
@@ -74,111 +95,110 @@ impl App {
             p.focusable = true;
             s.nodes.push(p);
         }
-        // Find bar.
-        if let Some(bar) = g.find_bar {
-            let name = if self.find.goto.is_some() { "Go to line" } else { "Find and replace" };
-            s.nodes.push(Node::new(FIND_BAR, ROOT, Role::Group, name, bar));
-            for b in FIND_BUTTONS {
-                let Some(&(rect, _)) = self.find.hits.iter().find(|(_, h)| *h == b) else { continue };
-                let (id, name, role, accel) = find_control(b, self.find.replace);
-                let mut n = Node::new(id, FIND_BAR, role, name, rect);
-                n.accel = accel.into();
-                // Every control of the bar is in its Tab order.
-                n.focusable = true;
-                match b {
-                    FindButton::FindField => {
-                        n.value = self.find.find.text();
-                        n.help = self.match_counter();
-                        self.a11y_field(&mut s, &mut n, &self.find.find);
-                    }
-                    FindButton::ReplaceField => {
-                        n.value = self.find.repl.text();
-                        self.a11y_field(&mut s, &mut n, &self.find.repl);
-                    }
-                    FindButton::GotoField => {
-                        n.value = self.find.goto.as_ref().map(|t| t.text()).unwrap_or_default();
-                        n.help = "Line, or line:column. Enter to go, Esc to close.".into();
-                        if let Some(t) = &self.find.goto {
-                            self.a11y_field(&mut s, &mut n, t);
-                        }
-                    }
-                    FindButton::Case => n.on = self.find.case,
-                    FindButton::Word => n.on = self.find.word,
-                    FindButton::Regex => n.on = self.find.regex,
-                    FindButton::AllTabs => n.on = self.find.all_tabs,
-                    FindButton::ToggleReplace => n.on = self.find.replace,
-                    _ => {}
-                }
-                s.nodes.push(n);
-            }
-            if self.find.goto.is_none() {
-                let mut c = Node::new(24, FIND_BAR, Role::Text, self.match_counter(), RectF::default());
-                c.focusable = false;
-                s.nodes.push(c);
-            }
-        }
-        // Main content.
-        if let Some(p) = &self.keys {
-            self.a11y_keys(&mut s, p);
-        } else if let Some(c) = &self.compare {
-            self.a11y_compare(&mut s, c);
-        } else {
-            let d = self.doc();
-            let e = &d.editor;
-            let mut n = Node::new(EDITOR, ROOT, Role::Document, "Text editor", g.editor);
-            n.help = d.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title());
-            n.text = Some(s.texts.len());
+    }
+
+    /// The find (or go-to-line) bar: every control in its Tab order, and the match counter.
+    fn a11y_find_bar(&self, s: &mut Snapshot, bar: RectF) {
+        let name = if self.find.goto.is_some() { "Go to line" } else { "Find and replace" };
+        s.nodes.push(Node::new(FIND_BAR, ROOT, Role::Group, name, bar));
+        for b in FIND_BUTTONS {
+            let Some(&(rect, _)) = self.find.hits.iter().find(|(_, h)| *h == b) else { continue };
+            let (id, name, role, accel) = find_control(b, self.find.replace);
+            let mut n = Node::new(id, FIND_BAR, role, name, rect);
+            n.accel = accel.into();
+            n.focusable = true;
+            self.describe_find_control(s, &mut n, b);
             s.nodes.push(n);
-            let primary = e.primary();
-            let mut sels: Vec<(usize, usize)> = vec![(primary.start(), primary.end())];
-            sels.extend(e.selections().iter().filter(|x| **x != primary).map(|x| (x.start(), x.end())));
-            let m = self.look.fonts.m;
-            let scroll_x = if self.wrap_on() { 0.0 } else { d.view.scroll_x };
-            let lines = self.view.placed.iter().map(|p| (p.start_char, p.entry.chars, g.text.t + p.y, p.entry.rows)).collect();
-            let wrap_cols = self.wrap_on().then(|| ((g.text.w() - 2.0 * TEXT_PAD) / m.char_w).floor().max(1.0) as usize);
-            s.texts.push(DocText {
-                rope: e.rope.clone(),
-                selections: sels,
-                caret: primary.head,
-                read_only: false,
-                geom: TextGeom {
-                    area: g.text,
-                    lines,
-                    x0: g.text.l + TEXT_PAD - scroll_x,
-                    char_w: m.char_w,
-                    line_h: m.line_h,
-                    wrap_cols,
-                    tab_width: e.tab_width,
-                    ..Default::default()
-                },
-                version: e.version,
-                exact: true,
-                ..self.editor_attrs()
-            });
-            if let Some(r) = g.preview {
-                self.a11y_preview(&mut s, r);
-            }
         }
-        // Status bar.
-        if let Some(r) = g.status {
-            s.nodes.push(Node::new(STATUS, ROOT, Role::StatusBar, "Status", r));
-            // Reading order: left to right.
-            let mut items = self.uia.status.clone();
-            items.sort_by(|a, b| a.0.l.total_cmp(&b.0.l));
-            for (rect, kind, text) in &items {
-                if text.is_empty() {
-                    continue;
+        if self.find.goto.is_none() {
+            let mut c = Node::new(24, FIND_BAR, Role::Text, self.match_counter(), RectF::default());
+            c.focusable = false;
+            s.nodes.push(c);
+        }
+    }
+
+    /// The value and help of a field (with its text), or the state of a toggle.
+    fn describe_find_control(&self, s: &mut Snapshot, n: &mut Node, b: FindButton) {
+        match b {
+            FindButton::FindField => {
+                n.value = self.find.find.text();
+                n.help = self.match_counter();
+                self.a11y_field(s, n, &self.find.find);
+            }
+            FindButton::ReplaceField => {
+                n.value = self.find.repl.text();
+                self.a11y_field(s, n, &self.find.repl);
+            }
+            FindButton::GotoField => {
+                n.value = self.find.goto.as_ref().map(|t| t.text()).unwrap_or_default();
+                n.help = "Line, or line:column. Enter to go, Esc to close.".into();
+                if let Some(t) = &self.find.goto {
+                    self.a11y_field(s, n, t);
                 }
-                let k = STATUS_KINDS.iter().position(|x| x == kind).unwrap_or(0) as u32;
-                let id = if *kind == StatusKind::Message { STATUS_MESSAGE } else { STATUS_ITEM + k };
-                let help = status_help(*kind);
-                let mut n = Node::new(id, STATUS, if help.is_empty() { Role::Text } else { Role::Button }, text.clone(), *rect);
-                n.help = help.into();
-                n.focusable = !n.help.is_empty();
-                s.nodes.push(n);
             }
+            FindButton::Case => n.on = self.find.case,
+            FindButton::Word => n.on = self.find.word,
+            FindButton::Regex => n.on = self.find.regex,
+            FindButton::AllTabs => n.on = self.find.all_tabs,
+            FindButton::ToggleReplace => n.on = self.find.replace,
+            _ => {}
         }
-        s
+    }
+
+    /// The editor document node and its text, with the selections (primary first) and the
+    /// geometry of the lines on screen.
+    fn a11y_editor(&self, s: &mut Snapshot) {
+        let (g, d) = (&self.geom, self.doc());
+        let e = &d.editor;
+        let mut n = Node::new(EDITOR, ROOT, Role::Document, "Text editor", g.editor);
+        n.help = d.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title());
+        n.text = Some(s.texts.len());
+        s.nodes.push(n);
+        let primary = e.primary();
+        let mut sels: Vec<(usize, usize)> = vec![(primary.start(), primary.end())];
+        sels.extend(e.selections().iter().filter(|x| **x != primary).map(|x| (x.start(), x.end())));
+        s.texts.push(DocText {
+            rope: e.rope.clone(),
+            selections: sels,
+            caret: primary.head,
+            read_only: false,
+            geom: self.editor_text_geom(),
+            version: e.version,
+            exact: true,
+            ..self.editor_attrs()
+        });
+    }
+
+    fn editor_text_geom(&self) -> TextGeom {
+        let (g, m) = (&self.geom, self.look.fonts.m);
+        let scroll_x = if self.wrap_on() { 0.0 } else { self.doc().view.scroll_x };
+        TextGeom {
+            area: g.text,
+            lines: self.view.placed.iter().map(|p| (p.start_char, p.entry.chars, g.text.t + p.y, p.entry.rows)).collect(),
+            x0: g.text.l + TEXT_PAD - scroll_x,
+            char_w: m.char_w,
+            line_h: m.line_h,
+            wrap_cols: self.wrap_on().then(|| ((g.text.w() - 2.0 * TEXT_PAD) / m.char_w).floor().max(1.0) as usize),
+            tab_width: self.doc().editor.tab_width,
+            ..Default::default()
+        }
+    }
+
+    /// The status bar items in reading order (left to right); items with a menu or command
+    /// are buttons.
+    fn a11y_status(&self, s: &mut Snapshot, r: RectF) {
+        s.nodes.push(Node::new(STATUS, ROOT, Role::StatusBar, "Status", r));
+        let mut items = self.uia.status.clone();
+        items.sort_by(|a, b| a.0.l.total_cmp(&b.0.l));
+        for (rect, kind, text) in items.into_iter().filter(|(_, _, text)| !text.is_empty()) {
+            let k = STATUS_KINDS.iter().position(|x| *x == kind).unwrap_or(0) as u32;
+            let id = if kind == StatusKind::Message { STATUS_MESSAGE } else { STATUS_ITEM + k };
+            let help = status_help(kind);
+            let mut n = Node::new(id, STATUS, if help.is_empty() { Role::Text } else { Role::Button }, text, rect);
+            n.help = help.into();
+            n.focusable = !n.help.is_empty();
+            s.nodes.push(n);
+        }
     }
 
     /// Font and colours of the editor text.

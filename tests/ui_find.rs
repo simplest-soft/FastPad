@@ -70,6 +70,31 @@ fn find_field_editing_keys() {
 }
 
 #[test]
+fn text_field_ignores_control_chars_unused_ctrl_keys_and_an_empty_clipboard() {
+    use lightpad::app::textinput::{InputEvent, TextInput};
+    let t = TestApp::new();
+    let _guard = ClipboardGuard(lightpad::platform::clipboard_get(t.hwnd), t.hwnd);
+    let mut f = TextInput::default();
+    assert!(matches!(f.char('a'), InputEvent::Changed));
+    assert!(matches!(f.char('\u{8}'), InputEvent::None));
+    assert!(matches!(f.char('\u{7F}'), InputEvent::None));
+    assert!(matches!(f.key(t.hwnd, b'Q' as u16, true, false), InputEvent::None));
+    unsafe {
+        use windows::Win32::System::DataExchange::*;
+        let mut tries = 0;
+        while OpenClipboard(Some(t.hwnd)).is_err() {
+            tries += 1;
+            assert!(tries < 100, "the clipboard stayed busy");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        EmptyClipboard().unwrap();
+        CloseClipboard().unwrap();
+    }
+    assert!(matches!(f.key(t.hwnd, b'V' as u16, true, false), InputEvent::Moved));
+    assert_eq!(f.text(), "a");
+}
+
+#[test]
 fn find_bar_option_keys_enter_and_tab() {
     let t = TestApp::new();
     t.set_text("x one one x");

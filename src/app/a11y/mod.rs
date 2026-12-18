@@ -4,6 +4,7 @@
 
 mod actions;
 mod caret;
+mod compare_view;
 mod queries;
 mod regions;
 mod snapshot;

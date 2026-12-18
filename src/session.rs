@@ -301,44 +301,22 @@ impl Persister {
 }
 
 fn persist_loop(dir: PathBuf, db: SessionDb, rx: Receiver<PersistMsg>, events: Sender<PersistEvent>, notify: Box<dyn Fn() + Send>) {
-    let mut store = match RecoveryStore::open(&dir.join("recovery")) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            let _ = events.send(PersistEvent::Error(format!("Cannot open the recovery folder: {e}")));
-            notify();
-            None
-        }
-    };
     let report = |ev: PersistEvent| {
         let _ = events.send(ev);
         notify();
     };
-    loop {
-        // With unsynced journal records, wake up in time to force them to the disk.
-        let msg = match store.as_mut().filter(|s| s.has_unsynced()) {
-            Some(s) => match rx.recv_timeout(crate::recovery::SYNC_INTERVAL) {
-                Ok(m) => m,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    s.sync();
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(m) => m,
-                Err(_) => break,
-            },
-        };
+    let mut store = match RecoveryStore::open(&dir.join("recovery")) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            report(PersistEvent::Error(format!("Cannot open the recovery folder: {e}")));
+            None
+        }
+    };
+    while let Some(msg) = next_message(&rx, &mut store) {
         match msg {
             PersistMsg::Checkpoint { doc, rope, ops, force_snapshot } => {
-                let Some(store) = store.as_mut() else { continue };
-                let t = std::time::Instant::now();
-                let ops_bytes: usize = ops.iter().map(|o| o.text.len()).sum();
-                let snapshot = force_snapshot || store.needs_snapshot(doc) || ops_bytes > (1 << 20);
-                let r = if snapshot { store.write_snapshot(doc, &rope) } else { store.append(doc, &ops).or_else(|_| store.write_snapshot(doc, &rope)) };
-                match r {
-                    Ok(()) => report(PersistEvent::Checkpointed { doc, micros: t.elapsed().as_micros() as u64 }),
-                    Err(e) => report(PersistEvent::Error(format!("Cannot write recovery data: {e}"))),
+                if let Some(store) = store.as_mut() {
+                    report(checkpoint(store, doc, &rope, &ops, force_snapshot));
                 }
             }
             PersistMsg::Remove { doc } => {
@@ -368,5 +346,31 @@ fn persist_loop(dir: PathBuf, db: SessionDb, rx: Receiver<PersistMsg>, events: S
                 break;
             }
         }
+    }
+}
+
+/// The next message, or None once the app is gone. With unsynced journal records, wakes up in
+/// time to force them to the disk.
+fn next_message(rx: &Receiver<PersistMsg>, store: &mut Option<RecoveryStore>) -> Option<PersistMsg> {
+    loop {
+        let Some(s) = store.as_mut().filter(|s| s.has_unsynced()) else { return rx.recv().ok() };
+        match rx.recv_timeout(crate::recovery::SYNC_INTERVAL) {
+            Ok(m) => return Some(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => s.sync(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// Appends the edits to the document's journal, or writes a snapshot (when asked, when the
+/// journal is due for one, after more than 1 MiB of edits, or when appending fails).
+fn checkpoint(store: &mut RecoveryStore, doc: u64, rope: &Rope, ops: &[JournalOp], force_snapshot: bool) -> PersistEvent {
+    let t = std::time::Instant::now();
+    let ops_bytes: usize = ops.iter().map(|o| o.text.len()).sum();
+    let snapshot = force_snapshot || store.needs_snapshot(doc) || ops_bytes > (1 << 20);
+    let r = if snapshot { store.write_snapshot(doc, rope) } else { store.append(doc, ops).or_else(|_| store.write_snapshot(doc, rope)) };
+    match r {
+        Ok(()) => PersistEvent::Checkpointed { doc, micros: t.elapsed().as_micros() as u64 },
+        Err(e) => PersistEvent::Error(format!("Cannot write recovery data: {e}")),
     }
 }

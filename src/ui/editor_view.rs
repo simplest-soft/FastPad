@@ -212,58 +212,76 @@ impl EditorView {
 /// Builds a line entry: a text layout (wrapped or not) or a long-line grid entry.
 pub fn build_entry(p: &LayoutParams, text: String, spans: &[Span]) -> LineEntry {
     let chars = text.chars().count();
-    let m = p.metrics;
     if chars > LONG_LINE {
-        let rows = match p.wrap_width {
-            Some(w) => {
-                let cols = ((w / m.char_w).floor() as usize).max(1);
-                chars.div_ceil(cols).max(1) as u32
-            }
-            None => 1,
-        };
-        return LineEntry { width: chars as f32 * m.char_w, text, layout: None, u16_of_char: None, chars, rows, long: true, serial: next_serial() };
+        return long_entry(p, text, chars);
     }
     let u16s: Vec<u16> = text.encode_utf16().collect();
-    let u16_of_char = if u16s.len() == chars {
-        None
-    } else {
-        let mut v = Vec::with_capacity(chars + 1);
-        let mut acc = 0u32;
-        for c in text.chars() {
-            v.push(acc);
-            acc += c.len_utf16() as u32;
+    let u16_of_char = if u16s.len() == chars { None } else { Some(u16_offsets_of_chars(&text, chars)) };
+    let m = p.metrics;
+    let layout = p.dw.layout(&u16s, p.fmt, p.wrap_width.unwrap_or(1_000_000.0), m.line_h * 4.0).ok();
+    let (width, rows) = match &layout {
+        Some(l) => {
+            set_up_line_layout(p, l);
+            colour_spans(p.dw, l, &text, spans);
+            let mt = gfx::layout_metrics(l);
+            (mt.widthIncludingTrailingWhitespace, mt.lineCount.max(1))
         }
-        v.push(acc);
-        Some(v)
+        None => (0.0, 1),
     };
-    let max_w = p.wrap_width.unwrap_or(1_000_000.0);
-    let layout = p.dw.layout(&u16s, p.fmt, max_w, m.line_h * 4.0).ok();
-    let mut width = 0.0;
-    let mut rows = 1;
-    if let Some(l) = &layout {
-        unsafe {
-            let _ = l.SetIncrementalTabStop(m.char_w * p.tab_width.max(1) as f32);
-            if p.wrap_width.is_some() {
-                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            }
-            let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, m.line_h, m.baseline);
-        }
-        // Colours: byte spans -> UTF-16 ranges.
-        if !spans.is_empty() {
-            let b2u = byte_to_u16_table(&text);
-            for s in spans {
-                let a = b2u[(s.start as usize).min(text.len())];
-                let b = b2u[(s.end as usize).min(text.len())];
-                if b > a {
-                    gfx::set_effect(p.dw, l, s.tok as usize, a, b - a);
-                }
-            }
-        }
-        let mt = gfx::layout_metrics(l);
-        width = mt.widthIncludingTrailingWhitespace;
-        rows = mt.lineCount.max(1);
-    }
     LineEntry { text, layout, u16_of_char, chars, rows, width, long: false, serial: next_serial() }
+}
+
+/// A line too long for a layout: drawn on the monospace grid, in rows of whole columns when
+/// wrapping.
+fn long_entry(p: &LayoutParams, text: String, chars: usize) -> LineEntry {
+    let m = p.metrics;
+    let rows = match p.wrap_width {
+        Some(w) => {
+            let cols = ((w / m.char_w).floor() as usize).max(1);
+            chars.div_ceil(cols).max(1) as u32
+        }
+        None => 1,
+    };
+    LineEntry { width: chars as f32 * m.char_w, text, layout: None, u16_of_char: None, chars, rows, long: true, serial: next_serial() }
+}
+
+/// UTF-16 offset of each char of `text` (`chars` + 1 entries).
+fn u16_offsets_of_chars(text: &str, chars: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(chars + 1);
+    let mut acc = 0u32;
+    for c in text.chars() {
+        v.push(acc);
+        acc += c.len_utf16() as u32;
+    }
+    v.push(acc);
+    v
+}
+
+/// Tab stops, wrapping and the uniform line spacing of the editor.
+fn set_up_line_layout(p: &LayoutParams, l: &IDWriteTextLayout) {
+    let m = p.metrics;
+    unsafe {
+        let _ = l.SetIncrementalTabStop(m.char_w * p.tab_width.max(1) as f32);
+        if p.wrap_width.is_some() {
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, m.line_h, m.baseline);
+    }
+}
+
+/// Colours: byte spans of `text` become UTF-16 ranges of the layout.
+fn colour_spans(dw: &Dw, l: &IDWriteTextLayout, text: &str, spans: &[Span]) {
+    if spans.is_empty() {
+        return;
+    }
+    let b2u = byte_to_u16_table(text);
+    for s in spans {
+        let a = b2u[(s.start as usize).min(text.len())];
+        let b = b2u[(s.end as usize).min(text.len())];
+        if b > a {
+            gfx::set_effect(dw, l, s.tok as usize, a, b - a);
+        }
+    }
 }
 
 /// UTF-16 offset for each byte offset of `s` (len + 1 entries).

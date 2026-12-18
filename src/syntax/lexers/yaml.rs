@@ -38,10 +38,8 @@ pub(super) fn lex_yaml(lx: &mut Lx, state: u8) -> u8 {
                 lx.i = e;
             }
             b'&' | b'*' if lx.peek(1) != b' ' && lx.peek(1) != 0 => {
-                let mut e = s + 1;
-                while e < b.len() && !matches!(b[e], b' ' | b',' | b']' | b'}') {
-                    e += 1;
-                }
+                // An anchor or alias.
+                let e = b[s + 1..].iter().position(|c| matches!(c, b' ' | b',' | b']' | b'}')).map_or(b.len(), |p| s + 1 + p);
                 lx.push(s, e, Tok::Variable);
                 lx.i = e;
             }
@@ -60,38 +58,47 @@ pub(super) fn lex_yaml(lx: &mut Lx, state: u8) -> u8 {
                 lx.i += 1;
             }
             b' ' | b'\t' => lx.i += 1,
-            _ => {
-                // A plain scalar up to " #", ": " (key) or a flow indicator.
-                let mut e = s;
-                while e < b.len() {
-                    if b[e] == b':' && (e + 1 == b.len() || b[e + 1] == b' ') {
-                        break;
-                    }
-                    if b[e] == b' ' && b.get(e + 1) == Some(&b'#') {
-                        break;
-                    }
-                    if matches!(b[e], b',' | b']' | b'}') && b[..s].iter().any(|&c| c == b'[' || c == b'{') {
-                        break;
-                    }
-                    e += 1;
-                }
-                let word = std::str::from_utf8(&b[s..e]).unwrap_or("").trim_end();
-                let we = s + word.len();
-                if e < b.len() && b[e] == b':' {
-                    lx.push(s, we, Tok::Attribute);
-                    lx.push(e, e + 1, Tok::Punct);
-                    lx.i = e + 1;
-                } else {
-                    let tok = match word {
-                        "true" | "false" | "True" | "False" | "TRUE" | "FALSE" | "null" | "Null" | "NULL" | "~" | "yes" | "no" => Tok::Constant,
-                        w if w.parse::<f64>().is_ok() || w.starts_with("0x") || w == ".inf" || w == ".nan" => Tok::Number,
-                        _ => Tok::Normal,
-                    };
-                    lx.push(s, we, tok);
-                    lx.i = e.max(s + 1);
-                }
-            }
+            _ => plain_scalar(lx),
         }
     }
     next
+}
+
+/// A plain scalar up to " #", ": " (a key, coloured with its colon) or a flow indicator.
+fn plain_scalar(lx: &mut Lx) {
+    let (b, s) = (lx.b, lx.i);
+    let e = plain_scalar_end(b, s);
+    let word = std::str::from_utf8(&b[s..e]).unwrap_or("").trim_end();
+    let word_end = s + word.len();
+    if e < b.len() && b[e] == b':' {
+        lx.push(s, word_end, Tok::Attribute);
+        lx.push(e, e + 1, Tok::Punct);
+        lx.i = e + 1;
+    } else {
+        lx.push(s, word_end, scalar_token(word));
+        lx.i = e.max(s + 1);
+    }
+}
+
+fn plain_scalar_end(b: &[u8], s: usize) -> usize {
+    let in_flow = || b[..s].iter().any(|&c| c == b'[' || c == b'{');
+    let mut e = s;
+    while e < b.len() {
+        let key_colon = b[e] == b':' && (e + 1 == b.len() || b[e + 1] == b' ');
+        let comment = b[e] == b' ' && b.get(e + 1) == Some(&b'#');
+        if key_colon || comment || (matches!(b[e], b',' | b']' | b'}') && in_flow()) {
+            break;
+        }
+        e += 1;
+    }
+    e
+}
+
+/// Constants (booleans, null) and numbers among plain scalars.
+fn scalar_token(word: &str) -> Tok {
+    match word {
+        "true" | "false" | "True" | "False" | "TRUE" | "FALSE" | "null" | "Null" | "NULL" | "~" | "yes" | "no" => Tok::Constant,
+        w if w.parse::<f64>().is_ok() || w.starts_with("0x") || w == ".inf" || w == ".nan" => Tok::Number,
+        _ => Tok::Normal,
+    }
 }

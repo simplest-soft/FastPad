@@ -43,44 +43,59 @@ impl App {
             self.exec(if delta > 0 { Command::ZoomIn } else { Command::ZoomOut });
             return;
         }
-        let mut lines_per = 3u32;
-        unsafe {
-            let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines_per as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        }
-        let lines_per = if lines_per == u32::MAX { self.visible_lines() as u32 } else { lines_per.max(1) };
+        let lines_per_notch = self.wheel_scroll_lines() as f64;
         let steps = delta as f64 / 120.0;
+        let sideways = horizontal || shift;
         let area = self.area_at(x, y);
         if let Area::Keys(_) = area {
             if !horizontal {
                 self.keys_wheel(steps);
             }
-            return;
-        }
-        if self.compare.is_some() {
-            if horizontal || shift {
-                if let Some(c) = &mut self.compare {
-                    c.scroll_x = (c.scroll_x + steps as f32 * 40.0).max(0.0);
-                }
-                self.invalidate();
-            } else {
-                self.compare_scroll_by(-steps * lines_per as f64);
-            }
-            return;
-        }
-        if matches!(area, Area::Preview | Area::PreviewLink(_)) {
-            self.preview.scroll = (self.preview.scroll - steps as f32 * lines_per as f32 * 20.0).max(0.0);
+        } else if self.compare.is_some() {
+            self.wheel_compare(steps, lines_per_notch, sideways);
+        } else if matches!(area, Area::Preview | Area::PreviewLink(_)) {
+            self.preview.scroll = (self.preview.scroll - steps as f32 * lines_per_notch as f32 * 20.0).max(0.0);
             self.invalidate();
+        } else if sideways {
+            self.wheel_editor_sideways(steps, horizontal);
+        } else {
+            self.wheel_editor(steps * lines_per_notch);
+        }
+    }
+
+    /// Lines per wheel notch from the system settings ("one screen" gives a page).
+    fn wheel_scroll_lines(&self) -> u32 {
+        let mut lines = 3u32;
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
+        if lines == u32::MAX { self.visible_lines() as u32 } else { lines.max(1) }
+    }
+
+    fn wheel_compare(&mut self, steps: f64, lines_per_notch: f64, sideways: bool) {
+        if !sideways {
+            self.compare_scroll_by(-steps * lines_per_notch);
             return;
         }
-        if horizontal || shift {
-            if !self.wrap_on() {
-                let sx = self.doc().view.scroll_x;
-                let sign = if horizontal { 1.0 } else { -1.0 };
-                self.set_scroll_x(sx + sign * steps as f32 * self.look.fonts.m.char_w * 8.0);
-            }
+        if let Some(c) = &mut self.compare {
+            c.scroll_x = (c.scroll_x + steps as f32 * 40.0).max(0.0);
+        }
+        self.invalidate();
+    }
+
+    /// Horizontal wheel, or Shift+wheel (which scrolls the other way); nothing while wrapping.
+    fn wheel_editor_sideways(&mut self, steps: f64, horizontal: bool) {
+        if self.wrap_on() {
             return;
         }
-        self.scroll_by_lines(-steps * lines_per as f64);
+        let scroll_x = self.doc().view.scroll_x;
+        let sign = if horizontal { 1.0 } else { -1.0 };
+        self.set_scroll_x(scroll_x + sign * steps as f32 * self.look.fonts.m.char_w * 8.0);
+    }
+
+    /// Scrolls the editor, extending a selection being dragged to the new pointer position.
+    fn wheel_editor(&mut self, lines: f64) {
+        self.scroll_by_lines(-lines);
         if self.mouse.selecting {
             let (mx, my) = self.mouse.pos;
             self.render();

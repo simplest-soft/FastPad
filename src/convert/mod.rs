@@ -163,39 +163,61 @@ pub fn is_json_number(s: &str) -> bool {
     if i >= b.len() {
         return false;
     }
+    // The integer part: 0, or digits without a leading zero.
     if b[i] == b'0' {
         i += 1;
     } else if b[i].is_ascii_digit() {
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
+        i = digits_end(b, i);
     } else {
         return false;
     }
     if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let s0 = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == s0 {
-            return false;
-        }
+        let Some(e) = some_digits_end(b, i + 1) else { return false };
+        i = e;
     }
     if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
         i += 1;
         if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
             i += 1;
         }
-        let s0 = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == s0 {
-            return false;
-        }
+        let Some(e) = some_digits_end(b, i) else { return false };
+        i = e;
     }
     i == b.len()
+}
+
+fn digits_end(b: &[u8], from: usize) -> usize {
+    b[from..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |p| from + p)
+}
+
+/// The end of at least one digit from `from`.
+fn some_digits_end(b: &[u8], from: usize) -> Option<usize> {
+    let e = digits_end(b, from);
+    (e > from).then_some(e)
+}
+
+/// Decimal text of digits in `radix`, of any length (converted digit by digit). None when
+/// empty or a digit is invalid.
+fn radix_to_decimal(digits_in: &str, radix: u32) -> Option<String> {
+    if digits_in.is_empty() {
+        return None;
+    }
+    let mut digits: Vec<u8> = vec![0];
+    for c in digits_in.chars() {
+        let mut carry = c.to_digit(radix)?;
+        for x in digits.iter_mut().rev() {
+            let n = *x as u32 * radix + carry;
+            *x = (n % 10) as u8;
+            carry = n / 10;
+        }
+        while carry > 0 {
+            digits.insert(0, (carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    let s: String = digits.iter().map(|d| (b'0' + d) as char).collect();
+    let s = s.trim_start_matches('0');
+    Some(if s.is_empty() { "0" } else { s }.to_string())
 }
 
 /// Normalizes YAML/TOML number spellings (`+1`, `0x1F`, `1_000`, `.5`, `5.`) to JSON number
@@ -217,27 +239,7 @@ pub fn normalize_number(s: &str) -> Option<String> {
     let sign = if neg { "-" } else { "" };
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(d) = body.strip_prefix(prefix) {
-            if d.is_empty() {
-                return None;
-            }
-            // Arbitrary length: convert digit by digit into decimal text.
-            let mut digits: Vec<u8> = vec![0];
-            for c in d.chars() {
-                let v = c.to_digit(radix)?;
-                let mut carry = v;
-                for x in digits.iter_mut().rev() {
-                    let n = *x as u32 * radix + carry;
-                    *x = (n % 10) as u8;
-                    carry = n / 10;
-                }
-                while carry > 0 {
-                    digits.insert(0, (carry % 10) as u8);
-                    carry /= 10;
-                }
-            }
-            let s: String = digits.iter().map(|d| (b'0' + d) as char).collect();
-            let s = s.trim_start_matches('0');
-            let s = if s.is_empty() { "0" } else { s };
+            let s = radix_to_decimal(d, radix)?;
             return Some(format!("{}{s}", if s == "0" { "" } else { sign }));
         }
     }

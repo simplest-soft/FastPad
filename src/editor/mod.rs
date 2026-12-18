@@ -6,6 +6,7 @@ mod lines;
 mod selection;
 
 pub use lines::{line_end, map_pos};
+use lines::{normalize_edits, selections_after};
 
 pub mod movement;
 pub mod ops;
@@ -224,24 +225,8 @@ impl Editor {
     // ----- edits -----
 
     /// Applies non-overlapping edits given in current coordinates (any order).
-    pub fn edit(&mut self, kind: EditKind, mut edits: Vec<(Range<usize>, String)>, after: After) {
-        let max = self.rope.len_chars();
-        for e in edits.iter_mut() {
-            e.0.end = e.0.end.min(max);
-            e.0.start = e.0.start.min(e.0.end);
-        }
-        edits.sort_by_key(|e| (e.0.start, e.0.end));
-        // Drop overlaps (keep the first).
-        let mut clean: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
-        for e in edits {
-            if let Some(last) = clean.last()
-                && e.0.start < last.0.end
-            {
-                continue;
-            }
-            clean.push(e);
-        }
-        let edits: Vec<(Range<usize>, String)> = clean.into_iter().filter(|e| !(e.0.is_empty() && e.1.is_empty())).collect();
+    pub fn edit(&mut self, kind: EditKind, edits: Vec<(Range<usize>, String)>, after: After) {
+        let edits = normalize_edits(edits, self.rope.len_chars());
         if edits.is_empty() {
             if let After::Explicit(s) = after {
                 self.set_selections(s);
@@ -249,22 +234,19 @@ impl Editor {
             return;
         }
         let before = self.sels.clone();
-        // New selections, computed in post-edit coordinates.
-        let mut delta: isize = 0;
-        let mut inserted_ranges = Vec::with_capacity(edits.len());
-        for (r, text) in &edits {
-            let n = text.chars().count();
-            let start = (r.start as isize + delta) as usize;
-            inserted_ranges.push(start..start + n);
-            delta += n as isize - r.len() as isize;
-        }
-        let new_sels: Vec<Selection> = match after {
-            After::CaretAtEnd => inserted_ranges.iter().map(|r| Selection::caret(r.end)).collect(),
-            After::SelectInserted => inserted_ranges.iter().map(|r| Selection::new(r.start, r.end)).collect(),
-            After::Map => before.iter().map(|s| Selection::new(map_pos(s.anchor, &edits), map_pos(s.head, &edits))).collect(),
-            After::Explicit(v) => v,
-        };
-        // Apply from last to first so earlier offsets stay valid.
+        let new_sels = selections_after(after, &edits, &before);
+        let changes = self.apply_edits(edits);
+        self.redo.clear();
+        let now = (self.clock)();
+        self.select_after_edit(new_sels, before.len());
+        self.record_undo(kind, changes, before, now);
+        self.sealed = kind == EditKind::Other;
+        self.enforce_undo_limit();
+    }
+
+    /// Applies sorted edits from last to first, so earlier offsets stay valid; returns the
+    /// changes for undo.
+    fn apply_edits(&mut self, edits: Vec<(Range<usize>, String)>) -> Vec<Change> {
         let mut changes = Vec::with_capacity(edits.len());
         let first_line = self.rope.char_to_line(edits[0].0.start);
         for (r, text) in edits.into_iter().rev() {
@@ -273,13 +255,22 @@ impl Editor {
             changes.push(Change { pos: r.start, removed, inserted: text });
         }
         self.mark_dirty(first_line);
-        self.redo.clear();
-        let now = (self.clock)();
+        changes
+    }
+
+    /// Sets the selections after an edit, keeping the primary one when their number did not
+    /// change.
+    fn select_after_edit(&mut self, sels: Vec<Selection>, count_before: usize) {
         let primary_before = self.primary;
-        self.set_selections_raw(new_sels, false);
-        if self.primary == 0 && primary_before < self.sels.len() && self.sels.len() == before.len() {
+        self.set_selections_raw(sels, false);
+        if self.primary == 0 && primary_before < self.sels.len() && self.sels.len() == count_before {
             self.primary = primary_before;
         }
+    }
+
+    /// Adds the changes to the last undo step when they continue it (same kind of typing,
+    /// soon after, nothing in between), otherwise starts a new step.
+    fn record_undo(&mut self, kind: EditKind, changes: Vec<Change>, before: Vec<Selection>, now: u64) {
         let coalesce =
             !self.sealed && kind != EditKind::Other && self.undo.last().is_some_and(|t| t.kind == kind && now.saturating_sub(t.time) < COALESCE_MS && t.id == self.state);
         if coalesce {
@@ -298,8 +289,6 @@ impl Editor {
             self.undo.push(t);
             self.state = id;
         }
-        self.sealed = kind == EditKind::Other;
-        self.enforce_undo_limit();
     }
 
     fn enforce_undo_limit(&mut self) {

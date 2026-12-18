@@ -26,66 +26,80 @@ pub fn detect_delimiter(text: &str) -> char {
 
 /// Splits into records of fields.
 pub fn records(text: &str, d: char) -> Result<Vec<Vec<String>>, String> {
-    let mut rows = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
+    let mut r = Records { rows: Vec::new(), row: Vec::new(), field: String::new(), line: 1, any: false };
     let mut it = text.chars().peekable();
-    let mut in_q = false;
-    let mut line = 1;
-    let mut quote_line = 0;
-    let mut any = false;
+    let mut quote_line = None;
     while let Some(c) = it.next() {
-        if in_q {
-            if c == '"' {
-                if it.peek() == Some(&'"') {
-                    it.next();
-                    field.push('"');
-                } else {
-                    in_q = false;
-                }
-            } else {
-                if c == '\n' {
-                    line += 1;
-                }
-                field.push(c);
+        if quote_line.is_some() {
+            if r.quoted_char(c, &mut it) {
+                quote_line = None;
             }
             continue;
         }
         match c {
-            '"' if field.is_empty() => {
-                in_q = true;
-                quote_line = line;
-                any = true;
+            '"' if r.field.is_empty() => {
+                quote_line = Some(r.line);
+                r.any = true;
             }
             c if c == d => {
-                row.push(std::mem::take(&mut field));
-                any = true;
+                r.row.push(std::mem::take(&mut r.field));
+                r.any = true;
             }
             '\r' | '\n' => {
                 if c == '\r' && it.peek() == Some(&'\n') {
                     it.next();
                 }
-                line += 1;
-                if any || !field.is_empty() {
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
-                }
-                any = false;
+                r.line += 1;
+                r.end_record();
             }
             _ => {
-                field.push(c);
-                any = true;
+                r.field.push(c);
+                r.any = true;
             }
         }
     }
-    if in_q {
-        return Err(format!("unterminated quoted field (starts on line {quote_line})"));
+    if let Some(l) = quote_line {
+        return Err(format!("unterminated quoted field (starts on line {l})"));
     }
-    if any || !field.is_empty() {
-        row.push(field);
-        rows.push(row);
+    r.end_record();
+    Ok(r.rows)
+}
+
+/// Records read so far, and the record and field being read (`any`: it has content).
+struct Records {
+    rows: Vec<Vec<String>>,
+    row: Vec<String>,
+    field: String,
+    line: usize,
+    any: bool,
+}
+
+impl Records {
+    /// A character inside a quoted field (`""` is a quote); true at its closing quote.
+    fn quoted_char(&mut self, c: char, it: &mut std::iter::Peekable<std::str::Chars>) -> bool {
+        if c == '"' {
+            if it.peek() != Some(&'"') {
+                return true;
+            }
+            it.next();
+            self.field.push('"');
+        } else {
+            if c == '\n' {
+                self.line += 1;
+            }
+            self.field.push(c);
+        }
+        false
     }
-    Ok(rows)
+
+    /// Ends the record, unless it is an empty line.
+    fn end_record(&mut self) {
+        if self.any || !self.field.is_empty() {
+            self.row.push(std::mem::take(&mut self.field));
+            self.rows.push(std::mem::take(&mut self.row));
+        }
+        self.any = false;
+    }
 }
 
 /// Infers numbers and booleans with strict JSON syntax (so "007" stays text).

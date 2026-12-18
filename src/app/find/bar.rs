@@ -1,8 +1,21 @@
 //! The bar's controls: buttons, keys, tab order, focus and typing.
 
 use super::{BACKGROUND_SEARCH_BYTES, FindButton};
+use crate::app::textinput::InputEvent;
 use crate::app::{App, Focus};
 use crate::editor::Selection;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// The search option toggled by Alt+`vk` in the find bar.
+fn option_for_alt_key(vk: u16) -> Option<FindButton> {
+    match vk as u8 {
+        b'C' => Some(FindButton::Case),
+        b'W' => Some(FindButton::Word),
+        b'R' => Some(FindButton::Regex),
+        b'A' => Some(FindButton::AllTabs),
+        _ => None,
+    }
+}
 
 impl App {
     /// Activates a find-bar button.
@@ -28,69 +41,77 @@ impl App {
 
     /// Keys while a bar field has focus. Returns true when handled.
     pub fn bar_key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::*;
-        let k = VIRTUAL_KEY(vk);
-        if k == VK_ESCAPE {
+        let key = VIRTUAL_KEY(vk);
+        if key == VK_ESCAPE {
             self.close_find();
             return true;
         }
-        if k == VK_TAB && !ctrl && !alt {
+        if key == VK_TAB && !ctrl && !alt {
             self.bar_tab(shift);
             return true;
         }
-        if let Focus::FindButton(b) = self.focus
-            && !alt
-        {
-            if matches!(k, VK_RETURN | VK_SPACE) && !ctrl {
-                self.find_button(b);
-                self.invalidate();
-                return true;
+        match self.focus {
+            Focus::FindButton(b) if !alt => self.bar_button_key(b, key, ctrl),
+            Focus::Goto => self.goto_field_key(vk, ctrl, shift),
+            _ if alt => self.bar_alt_key(vk),
+            _ if key == VK_RETURN => {
+                self.bar_submit(ctrl, shift);
+                true
             }
+            _ => self.search_field_key(vk, ctrl, shift),
+        }
+    }
+
+    /// Enter or Space presses the focused bar button.
+    fn bar_button_key(&mut self, b: FindButton, key: VIRTUAL_KEY, ctrl: bool) -> bool {
+        if !matches!(key, VK_RETURN | VK_SPACE) || ctrl {
             return false;
         }
-        if self.focus == Focus::Goto {
-            if k == VK_RETURN {
-                self.goto_submit();
-                return true;
-            }
-            if let Some(t) = &mut self.find.goto {
-                let r = t.key(self.hwnd, vk, ctrl, shift);
-                self.invalidate();
-                return !matches!(r, crate::app::textinput::InputEvent::None);
-            }
-            return false;
-        }
-        if alt {
-            let b = match vk as u8 {
-                b'C' => Some(FindButton::Case),
-                b'W' => Some(FindButton::Word),
-                b'R' => Some(FindButton::Regex),
-                b'A' => Some(FindButton::AllTabs),
-                _ => None,
-            };
-            if let Some(b) = b {
-                self.find_button(b);
-                return true;
-            }
-            return false;
-        }
-        if k == VK_RETURN {
-            if self.focus == Focus::Replace {
-                if ctrl { self.replace_all() } else { self.replace_one() }
-            } else {
-                self.find_next(!shift);
-            }
+        self.find_button(b);
+        self.invalidate();
+        true
+    }
+
+    /// Enter goes to the line; other keys edit the field.
+    fn goto_field_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
+        if VIRTUAL_KEY(vk) == VK_RETURN {
+            self.goto_submit();
             return true;
         }
         let hwnd = self.hwnd;
+        let Some(field) = &mut self.find.goto else { return false };
+        let event = field.key(hwnd, vk, ctrl, shift);
+        self.invalidate();
+        !matches!(event, InputEvent::None)
+    }
+
+    /// Alt+C, W, R and A toggle the search options.
+    fn bar_alt_key(&mut self, vk: u16) -> bool {
+        let Some(b) = option_for_alt_key(vk) else { return false };
+        self.find_button(b);
+        true
+    }
+
+    /// Enter: in the replace field replaces (Ctrl: all), in the find field finds (Shift: back).
+    fn bar_submit(&mut self, ctrl: bool, shift: bool) {
+        match (self.focus == Focus::Replace, ctrl) {
+            (true, true) => self.replace_all(),
+            (true, false) => self.replace_one(),
+            (false, _) => self.find_next(!shift),
+        }
+    }
+
+    /// Editing keys of the find or replace field; a changed search text searches again.
+    fn search_field_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
+        let hwnd = self.hwnd;
         let field = if self.focus == Focus::Replace { &mut self.find.repl } else { &mut self.find.find };
-        let r = field.key(hwnd, vk, ctrl, shift);
-        if matches!(r, crate::app::textinput::InputEvent::Changed) && self.focus == Focus::Find {
+        let event = field.key(hwnd, vk, ctrl, shift);
+        if matches!(event, InputEvent::Changed) && self.focus == Focus::Find {
             self.find.matches_valid = false;
             self.incremental_find();
         }
         self.invalidate();
-        !matches!(r, crate::app::textinput::InputEvent::None)
+        !matches!(event, InputEvent::None)
     }
 
     /// Controls of the bar in Tab order: the fields, then the buttons.

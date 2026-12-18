@@ -1,61 +1,63 @@
 //! Settings text: comments, the default file, and editing one key in place.
 
 use super::load::KNOWN_KEYS;
+use std::ops::ControlFlow;
 
 /// Removes `//` and `/* */` comments and trailing commas outside strings (lenient JSON).
 pub fn strip_json_comments(s: &str) -> String {
     let b: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    let mut in_str = false;
     while i < b.len() {
         let c = b[i];
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < b.len() {
-                out.push(b[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
+        i = if c == '"' {
+            copy_string(&b, i, &mut out)
         } else if c == '/' && b.get(i + 1) == Some(&'/') {
-            while i < b.len() && b[i] != '\n' {
-                i += 1;
-            }
+            b[i..].iter().position(|&c| c == '\n').map_or(b.len(), |p| i + p)
         } else if c == '/' && b.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
-                out.push(if b[i] == '\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            i += 2;
-        } else if c == ',' {
-            // Drop a trailing comma before } or ].
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_whitespace() {
-                j += 1;
-            }
-            if j < b.len() && (b[j] == '}' || b[j] == ']') {
-                out.push(' ');
-            } else {
-                out.push(c);
-            }
-            i += 1;
+            blank_block_comment(&b, i, &mut out)
         } else {
-            out.push(c);
-            i += 1;
-        }
+            out.push(if c == ',' && is_trailing_comma(&b, i) { ' ' } else { c });
+            i + 1
+        };
     }
     out
+}
+
+/// Copies the string starting at `i` (escapes included); returns the index after it.
+fn copy_string(b: &[char], i: usize, out: &mut String) -> usize {
+    out.push('"');
+    let mut j = i + 1;
+    while j < b.len() {
+        let c = b[j];
+        out.push(c);
+        if c == '\\' && j + 1 < b.len() {
+            out.push(b[j + 1]);
+            j += 2;
+            continue;
+        }
+        j += 1;
+        if c == '"' {
+            break;
+        }
+    }
+    j
+}
+
+/// Replaces a block comment with spaces (keeping its line breaks, so positions in error
+/// messages stay right); returns the index after it.
+fn blank_block_comment(b: &[char], i: usize, out: &mut String) -> usize {
+    let mut j = i + 2;
+    while j < b.len() && !(b[j] == '*' && b.get(j + 1) == Some(&'/')) {
+        out.push(if b[j] == '\n' { '\n' } else { ' ' });
+        j += 1;
+    }
+    j + 2
+}
+
+/// A comma followed (after blanks) by `}` or `]`.
+fn is_trailing_comma(b: &[char], i: usize) -> bool {
+    b[i + 1..].iter().find(|c| !c.is_whitespace()).is_some_and(|&c| c == '}' || c == ']')
 }
 
 /// The text written to a new settings.json: every setting with its default value.
@@ -98,17 +100,68 @@ pub fn default_settings_text() -> String {
 /// Sets one top-level key of a settings file (JSON with comments), keeping everything else
 /// (comments, order, formatting) unchanged. Adds the key when it is missing.
 pub fn set_key(text: &str, key: &str, value: &serde_json::Value) -> String {
-    let b = text.as_bytes();
     let val = value_text(value);
+    let found = walk_json(text, |st, end, depth| match key_value_start(text, (st, end), depth, key) {
+        Some(vs) => ControlFlow::Break(vs),
+        None => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(vs) => format!("{}{}{}", &text[..vs], val, &text[value_end(text, vs)..]),
+        ControlFlow::Continue(None) => format!("{{\n    \"{key}\": {val}\n}}\n"),
+        ControlFlow::Continue(Some(close)) => {
+            // Insert before the final '}' (after the last non-space content).
+            let before = text[..close].trim_end();
+            let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+            format!("{}{}\n    \"{key}\": {val}\n{}", before, if needs_comma { "," } else { "" }, &text[close..])
+        }
+    }
+}
+
+/// Where the value of `key` starts, when the string `st..end` (end after its closing quote)
+/// at `depth` is that top-level key.
+fn key_value_start(text: &str, (st, end): (usize, usize), depth: i32, key: &str) -> Option<usize> {
+    if depth != 1 || text.get(st + 1..end.saturating_sub(1)) != Some(key) {
+        return None;
+    }
+    let rest = &text[end.min(text.len())..];
+    let ws = rest.len() - rest.trim_start().len();
+    if !rest[ws..].starts_with(':') {
+        return None;
+    }
+    let vstart = end + ws + 1;
+    Some(vstart + (text[vstart..].len() - text[vstart..].trim_start().len()))
+}
+
+/// Top-level keys of a settings file (JSON with comments) that Lightpad does not know, as byte
+/// ranges of the quoted key (quotes included) with the key's name. They are ignored on load.
+pub fn unknown_keys(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let _ = walk_json::<()>(text, |st, end, depth| {
+        let i = end.min(text.len());
+        if depth == 1 && text[i..].trim_start().starts_with(':') {
+            let raw = &text[st..i];
+            let name = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string());
+            if !KNOWN_KEYS.contains(&name.as_str()) {
+                out.push((st, i, name));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// Walks JSON with comments, calling `on_string(start, end, depth)` for every string (`end`
+/// is after its closing quote, past the text when unterminated). Stops when it breaks;
+/// otherwise returns the position of the last top-level `}`.
+fn walk_json<B>(text: &str, mut on_string: impl FnMut(usize, usize, i32) -> ControlFlow<B>) -> ControlFlow<B, Option<usize>> {
+    let b = text.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
     let mut last_close = None;
     while i < b.len() {
         let c = b[i];
         if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
+            i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p);
             continue;
         }
         if c == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -116,26 +169,11 @@ pub fn set_key(text: &str, key: &str, value: &serde_json::Value) -> String {
             continue;
         }
         if c == b'"' {
-            let st = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
+            let end = string_end(b, i);
+            if let ControlFlow::Break(found) = on_string(i, end, depth) {
+                return ControlFlow::Break(found);
             }
-            i += 1;
-            if depth == 1 && text.get(st + 1..i.saturating_sub(1)) == Some(key) {
-                // Is this a key? Look for ':'.
-                let rest = &text[i.min(text.len())..];
-                let ws = rest.len() - rest.trim_start().len();
-                if rest[ws..].starts_with(':') {
-                    let vstart = i + ws + 1;
-                    let vs = vstart + (text[vstart..].len() - text[vstart..].trim_start().len());
-                    let vend = value_end(text, vs);
-                    return format!("{}{}{}", &text[..vs], val, &text[vend..]);
-                }
-            }
+            i = end;
             continue;
         }
         match c {
@@ -150,59 +188,20 @@ pub fn set_key(text: &str, key: &str, value: &serde_json::Value) -> String {
         }
         i += 1;
     }
-    let Some(close) = last_close else { return format!("{{\n    \"{key}\": {val}\n}}\n") };
-    // Insert before the final '}' (after the last non-space content).
-    let before = text[..close].trim_end();
-    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
-    format!("{}{}\n    \"{key}\": {val}\n{}", before, if needs_comma { "," } else { "" }, &text[close..])
+    ControlFlow::Continue(last_close)
 }
 
-/// Top-level keys of a settings file (JSON with comments) that Lightpad does not know, as byte
-/// ranges of the quoted key (quotes included) with the key's name. They are ignored on load.
-pub fn unknown_keys(text: &str) -> Vec<(usize, usize, String)> {
-    let b = text.as_bytes();
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+/// The index after the closing quote of the string starting at `i` (one past the text when
+/// it is unterminated).
+fn string_end(b: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < b.len() && b[j] != b'"' {
+        if b[j] == b'\\' {
+            j += 1;
         }
-        if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            i = text[i + 2..].find("*/").map(|e| i + e + 4).unwrap_or(b.len());
-            continue;
-        }
-        if c == b'"' {
-            let st = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = (i + 1).min(b.len());
-            if depth == 1 && text[i..].trim_start().starts_with(':') {
-                let raw = &text[st..i];
-                let name = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string());
-                if !KNOWN_KEYS.contains(&name.as_str()) {
-                    out.push((st, i, name));
-                }
-            }
-            continue;
-        }
-        match c {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
+        j += 1;
     }
-    out
+    j + 1
 }
 
 /// A value as written into settings.json: a non-empty object one entry per line (indented for

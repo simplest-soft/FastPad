@@ -54,103 +54,113 @@ impl P<'_> {
     fn value(&mut self) -> Result<Value, String> {
         let Some(&c) = self.b.get(self.i) else { return Err(self.err("unexpected end of the document")) };
         match c {
-            b'{' => {
-                self.depth += 1;
-                if self.depth > MAX_DEPTH {
-                    return Err(self.err("nesting is too deep"));
-                }
-                self.i += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.ws()?;
-                    match self.b.get(self.i) {
-                        Some(b'}') => {
-                            self.i += 1;
-                            break;
-                        }
-                        Some(b'"') => {}
-                        None => return Err(self.err("unterminated object")),
-                        _ => return Err(self.err("expected a key in double quotes")),
-                    }
-                    let k = self.string()?;
-                    self.ws()?;
-                    if self.b.get(self.i) != Some(&b':') {
-                        return Err(self.err("expected ':'"));
-                    }
-                    self.i += 1;
-                    self.ws()?;
-                    let v = self.value()?;
-                    Value::obj_insert(&mut items, k, v);
-                    self.ws()?;
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return Err(self.err("expected ',' or '}'")),
-                    }
-                }
-                self.depth -= 1;
-                Ok(Value::Obj(items))
-            }
-            b'[' => {
-                self.depth += 1;
-                if self.depth > MAX_DEPTH {
-                    return Err(self.err("nesting is too deep"));
-                }
-                self.i += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.ws()?;
-                    if self.b.get(self.i) == Some(&b']') {
-                        self.i += 1;
-                        break;
-                    }
-                    if self.i >= self.b.len() {
-                        return Err(self.err("unterminated list"));
-                    }
-                    items.push(self.value()?);
-                    self.ws()?;
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return Err(self.err("expected ',' or ']'")),
-                    }
-                }
-                self.depth -= 1;
-                Ok(Value::Arr(items))
-            }
+            b'{' => self.nested(Self::object),
+            b'[' => self.nested(Self::array),
             b'"' => Ok(Value::Str(self.string()?)),
-            b't' if self.b[self.i..].starts_with(b"true") => {
-                self.i += 4;
-                Ok(Value::Bool(true))
-            }
-            b'f' if self.b[self.i..].starts_with(b"false") => {
-                self.i += 5;
-                Ok(Value::Bool(false))
-            }
-            b'n' if self.b[self.i..].starts_with(b"null") => {
-                self.i += 4;
-                Ok(Value::Null)
-            }
-            b'-' | b'0'..=b'9' => {
-                let st = self.i;
-                while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                    self.i += 1;
-                }
-                let t = &self.s[st..self.i];
-                if !is_json_number(t) {
-                    self.i = st;
-                    return Err(self.err(&format!("invalid number '{t}'")));
-                }
-                Ok(Value::Num(t.to_string()))
-            }
+            b't' if self.b[self.i..].starts_with(b"true") => self.keyword(4, Value::Bool(true)),
+            b'f' if self.b[self.i..].starts_with(b"false") => self.keyword(5, Value::Bool(false)),
+            b'n' if self.b[self.i..].starts_with(b"null") => self.keyword(4, Value::Null),
+            b'-' | b'0'..=b'9' => self.number(),
             _ => Err(self.err("unexpected character")),
         }
+    }
+
+    /// Parses an object or array one level deeper (limited to MAX_DEPTH).
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.err("nesting is too deep"));
+        }
+        self.i += 1;
+        let v = parse(self)?;
+        self.depth -= 1;
+        Ok(v)
+    }
+
+    fn keyword(&mut self, len: usize, v: Value) -> Result<Value, String> {
+        self.i += len;
+        Ok(v)
+    }
+
+    /// The members of an object, after its `{`.
+    fn object(&mut self) -> Result<Value, String> {
+        let mut items = Vec::new();
+        loop {
+            self.ws()?;
+            match self.b.get(self.i) {
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b'"') => {}
+                None => return Err(self.err("unterminated object")),
+                _ => return Err(self.err("expected a key in double quotes")),
+            }
+            let k = self.string()?;
+            self.ws()?;
+            if self.b.get(self.i) != Some(&b':') {
+                return Err(self.err("expected ':'"));
+            }
+            self.i += 1;
+            self.ws()?;
+            let v = self.value()?;
+            Value::obj_insert(&mut items, k, v);
+            self.ws()?;
+            if self.after_item(b'}', "expected ',' or '}'")? {
+                break;
+            }
+        }
+        Ok(Value::Obj(items))
+    }
+
+    /// The items of an array, after its `[`.
+    fn array(&mut self) -> Result<Value, String> {
+        let mut items = Vec::new();
+        loop {
+            self.ws()?;
+            if self.b.get(self.i) == Some(&b']') {
+                self.i += 1;
+                break;
+            }
+            if self.i >= self.b.len() {
+                return Err(self.err("unterminated list"));
+            }
+            items.push(self.value()?);
+            self.ws()?;
+            if self.after_item(b']', "expected ',' or ']'")? {
+                break;
+            }
+        }
+        Ok(Value::Arr(items))
+    }
+
+    /// After an item: `,` goes on, the closing bracket ends the collection (true).
+    fn after_item(&mut self, close: u8, expected: &str) -> Result<bool, String> {
+        match self.b.get(self.i) {
+            Some(b',') => {
+                self.i += 1;
+                Ok(false)
+            }
+            Some(&c) if c == close => {
+                self.i += 1;
+                Ok(true)
+            }
+            _ => Err(self.err(expected)),
+        }
+    }
+
+    /// A number in JSON syntax (kept as its text).
+    fn number(&mut self) -> Result<Value, String> {
+        let st = self.i;
+        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+            self.i += 1;
+        }
+        let t = &self.s[st..self.i];
+        if !is_json_number(t) {
+            self.i = st;
+            return Err(self.err(&format!("invalid number '{t}'")));
+        }
+        Ok(Value::Num(t.to_string()))
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -170,42 +180,53 @@ impl P<'_> {
                 }
                 Some(b'\\') => {
                     self.i += 1;
-                    let Some(&e) = self.b.get(self.i) else { return Err(self.err("unterminated string")) };
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u") {
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&lo) {
-                                    out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    // A lone high surrogate: replace it, keep the next character.
-                                    out.push('\u{FFFD}');
-                                    out.push(char::from_u32(lo).unwrap_or('\u{FFFD}'));
-                                }
-                            } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                            }
-                        }
-                        _ => {
-                            self.i -= 1;
-                            return Err(self.err("invalid escape"));
-                        }
-                    }
+                    self.escape_sequence(&mut out)?;
                 }
                 Some(_) => return Err(self.err("control character in string")),
             }
         }
+    }
+
+    /// The escape after a backslash.
+    fn escape_sequence(&mut self, out: &mut String) -> Result<(), String> {
+        let Some(&e) = self.b.get(self.i) else { return Err(self.err("unterminated string")) };
+        self.i += 1;
+        let c = match e {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => return self.unicode_escape(out),
+            _ => {
+                self.i -= 1;
+                return Err(self.err("invalid escape"));
+            }
+        };
+        out.push(c);
+        Ok(())
+    }
+
+    /// `\uXXXX`, or a surrogate pair `😀`.
+    fn unicode_escape(&mut self, out: &mut String) -> Result<(), String> {
+        let hi = self.hex4()?;
+        if !((0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u")) {
+            out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+            return Ok(());
+        }
+        self.i += 2;
+        let lo = self.hex4()?;
+        if (0xDC00..0xE000).contains(&lo) {
+            out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{FFFD}'));
+        } else {
+            // A lone high surrogate: replace it, keep the next character.
+            out.push('\u{FFFD}');
+            out.push(char::from_u32(lo).unwrap_or('\u{FFFD}'));
+        }
+        Ok(())
     }
 
     fn hex4(&mut self) -> Result<u32, String> {

@@ -1,56 +1,52 @@
 //! Drawing helpers for the editor: long lines on the monospace grid, squiggles, uncovered spans.
 
-use crate::ui::editor_view::LineEntry;
-use crate::ui::gfx::{Color, RectF};
-use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use super::editor_rows::Frame;
+use crate::app::look::Appearance;
+use crate::ui::editor_view::{Metrics, Placed};
+use crate::ui::gfx::{Color, Dw, RectF, Surface};
+use std::ops::Range;
+
+/// A piece of a long line drawn as one layout: its chars and where it goes (from the left of
+/// the scrolled text and the top of the row).
+struct Piece {
+    chars: Range<usize>,
+    x: f32,
+    dy: f32,
+}
 
 /// Draws the visible part of a long line on the monospace grid.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_long_line(
-    s: &mut crate::ui::gfx::Surface,
-    dw: &crate::ui::gfx::Dw,
-    fmt: &IDWriteTextFormat,
-    e: &LineEntry,
-    tx: f32,
-    y: f32,
-    scroll_x: f32,
-    view_w: f32,
-    m: &crate::ui::editor_view::Metrics,
-    wrap_cols: Option<usize>,
-    fg: Color,
-    slots: &[Color],
-) {
-    let chars: Vec<char> = e.text.chars().collect();
-    let draw = |s: &mut crate::ui::gfx::Surface, from: usize, to: usize, x: f32, y: f32| {
-        let t: String = chars[from..to].iter().map(|&c| if c == '\t' { ' ' } else { c }).collect();
-        if let Ok(l) = dw.layout_str(&t, fmt, 1_000_000.0, 100.0) {
-            unsafe {
-                let _ = l.SetLineSpacing(windows::Win32::Graphics::DirectWrite::DWRITE_LINE_SPACING_METHOD_UNIFORM, m.line_h, m.baseline);
-            }
-            s.draw_layout(dw, &l, x, y, fg, slots);
-        }
-    };
-    match wrap_cols {
-        Some(cols) => {
-            for row in 0..e.rows as usize {
-                let a = row * cols;
-                let b = ((row + 1) * cols).min(chars.len());
-                if a >= b {
-                    break;
-                }
-                draw(s, a, b, tx, y + row as f32 * m.line_h);
-            }
-        }
+pub(super) fn draw_long_line(s: &mut Surface, dw: &Dw, look: &Appearance, f: &Frame, p: &Placed, scroll_x: f32) {
+    let chars: Vec<char> = p.entry.text.chars().collect();
+    for piece in long_line_pieces(p, chars.len(), f, scroll_x) {
+        let text: String = chars[piece.chars].iter().map(|&c| if c == '\t' { ' ' } else { c }).collect();
+        draw_grid_text(s, dw, look, &f.m, &text, f.tx + piece.x, f.ty + p.y + piece.dy);
+    }
+}
+
+/// Every row of `cols` chars when wrapping; otherwise the columns in view.
+fn long_line_pieces(p: &Placed, len: usize, f: &Frame, scroll_x: f32) -> Vec<Piece> {
+    let m = &f.m;
+    match f.wrap_cols {
+        Some(cols) => (0..p.entry.rows as usize)
+            .map(|row| Piece { chars: row * cols..((row + 1) * cols).min(len), x: 0.0, dy: row as f32 * m.line_h })
+            .take_while(|piece| !piece.chars.is_empty())
+            .collect(),
         None => {
             let first = (scroll_x / m.char_w).floor().max(0.0) as usize;
-            let n = (view_w / m.char_w).ceil() as usize + 2;
-            let a = first.min(chars.len());
-            let b = (first + n).min(chars.len());
-            if a < b {
-                draw(s, a, b, tx + a as f32 * m.char_w, y);
-            }
+            let n = (f.g.text.w() / m.char_w).ceil() as usize + 2;
+            let chars = first.min(len)..(first + n).min(len);
+            if chars.is_empty() { Vec::new() } else { vec![Piece { x: chars.start as f32 * m.char_w, chars, dy: 0.0 }] }
         }
     }
+}
+
+/// One layout of editor text at (x, y) with the editor's uniform line spacing.
+fn draw_grid_text(s: &mut Surface, dw: &Dw, look: &Appearance, m: &Metrics, text: &str, x: f32, y: f32) {
+    let Ok(l) = dw.layout_str(text, &look.fonts.editor, 1_000_000.0, 100.0) else { return };
+    unsafe {
+        let _ = l.SetLineSpacing(windows::Win32::Graphics::DirectWrite::DWRITE_LINE_SPACING_METHOD_UNIFORM, m.line_h, m.baseline);
+    }
+    s.draw_layout(dw, &l, x, y, look.pal.fg, &look.slots);
 }
 
 /// Parts of `l..r` not covered by `other`'s horizontal span.

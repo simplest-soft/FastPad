@@ -3,6 +3,7 @@
 use super::Area;
 use crate::app::App;
 use crate::app::find::FindButton;
+use crate::app::keys::KeysHit;
 use crate::app::logic;
 use crate::app::paint::TEXT_PAD;
 use crate::ui::editor_view::long_cols;
@@ -12,96 +13,86 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 impl App {
     /// What is under (x, y). Small targets are tested before large areas.
     pub fn area_at(&self, x: f32, y: f32) -> Area {
+        if self.geom.tab_bar.contains(x, y) {
+            return self.tab_bar_area(x, y);
+        }
+        if let Some(area) = self.shortcuts_area(x, y).or_else(|| self.find_bar_area(x, y)).or_else(|| self.status_bar_area(x, y)) {
+            return area;
+        }
+        if self.compare.is_some() {
+            return self.compare_area(x, y);
+        }
+        self.preview_area(x, y).unwrap_or_else(|| self.editor_area(x, y))
+    }
+
+    fn tab_bar_area(&self, x: f32, y: f32) -> Area {
         let g = &self.geom;
-        if g.tab_bar.contains(x, y) {
-            for (i, r) in g.tab_close.iter().enumerate() {
-                if !r.is_empty() && r.contains(x, y) {
-                    return Area::TabClose(i);
-                }
-            }
-            if g.new_tab.contains(x, y) {
-                return Area::NewTab;
-            }
-            if let Some(pb) = g.preview_button
-                && pb.contains(x, y)
-            {
-                return Area::PreviewButton;
-            }
-            if let Some(i) = logic::tab_at(&g.tabs, x)
-                && x < g.tab_bar.r - logic::NEW_TAB_W - if g.preview_button.is_some() { logic::PREVIEW_BUTTON_W } else { 0.0 }
-            {
-                return Area::Tab(i);
-            }
-            return Area::TabStrip;
+        if let Some(i) = g.tab_close.iter().position(|r| !r.is_empty() && r.contains(x, y)) {
+            return Area::TabClose(i);
         }
-        if let Some(p) = &self.keys
-            && g.content.contains(x, y)
-        {
-            let hit = p.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
-            return Area::Keys(hit.unwrap_or(crate::app::keys::KeysHit::Body));
+        if g.new_tab.contains(x, y) {
+            return Area::NewTab;
         }
-        if let Some(fb) = g.find_bar
-            && fb.contains(x, y)
-        {
-            for (r, b) in &self.find.hits {
-                if r.contains(x, y) {
-                    return Area::Find(*b);
-                }
-            }
-            return Area::FindBar;
+        if g.preview_button.is_some_and(|r| r.contains(x, y)) {
+            return Area::PreviewButton;
         }
-        if let Some(s) = g.status
-            && s.contains(x, y)
-        {
-            for (r, k) in &g.status_hits {
-                if r.contains(x, y) {
-                    return Area::Status(*k);
-                }
-            }
-            return Area::StatusBar;
+        let buttons_w = logic::NEW_TAB_W + if g.preview_button.is_some() { logic::PREVIEW_BUTTON_W } else { 0.0 };
+        match logic::tab_at(&g.tabs, x) {
+            Some(i) if x < g.tab_bar.r - buttons_w => Area::Tab(i),
+            _ => Area::TabStrip,
         }
-        if let Some(c) = &self.compare {
-            for (r, b) in &c.hits {
-                if r.contains(x, y) {
-                    return Area::CompareButton(*b);
-                }
-            }
-            if g.content.contains(x, y) {
-                if x >= g.content.r - crate::app::SCROLL_W {
-                    return Area::CompareScroll;
-                }
-                return Area::Compare;
-            }
+    }
+
+    /// The shortcuts editor covers the whole content area while it is open.
+    fn shortcuts_area(&self, x: f32, y: f32) -> Option<Area> {
+        let panel = self.keys.as_ref().filter(|_| self.geom.content.contains(x, y))?;
+        Some(Area::Keys(hit_at(&panel.hits, x, y).unwrap_or(KeysHit::Body)))
+    }
+
+    fn find_bar_area(&self, x: f32, y: f32) -> Option<Area> {
+        self.geom.find_bar.filter(|r| r.contains(x, y))?;
+        Some(hit_at(&self.find.hits, x, y).map_or(Area::FindBar, Area::Find))
+    }
+
+    fn status_bar_area(&self, x: f32, y: f32) -> Option<Area> {
+        self.geom.status.filter(|r| r.contains(x, y))?;
+        Some(hit_at(&self.geom.status_hits, x, y).map_or(Area::StatusBar, Area::Status))
+    }
+
+    /// The compare view replaces the editor and the preview.
+    fn compare_area(&self, x: f32, y: f32) -> Area {
+        let content = self.geom.content;
+        if let Some(button) = self.compare.as_ref().and_then(|c| hit_at(&c.hits, x, y)) {
+            return Area::CompareButton(button);
+        }
+        if !content.contains(x, y) {
             return Area::None;
         }
-        if let Some(d) = g.divider
-            && RectF::new(d.l - 1.0, d.t, d.r + 1.0, d.b).contains(x, y)
-        {
-            return Area::Divider;
+        if x >= content.r - crate::app::SCROLL_W { Area::CompareScroll } else { Area::Compare }
+    }
+
+    /// The divider (with a pixel of slack on each side) and the Markdown preview.
+    fn preview_area(&self, x: f32, y: f32) -> Option<Area> {
+        if self.geom.divider.is_some_and(|d| RectF::new(d.l - 1.0, d.t, d.r + 1.0, d.b).contains(x, y)) {
+            return Some(Area::Divider);
         }
-        if let Some(p) = g.preview
-            && p.contains(x, y)
-        {
-            if let Some(i) = self.preview_link_at(x - p.l, y - p.t) {
-                return Area::PreviewLink(i);
-            }
-            return Area::Preview;
-        }
+        let pane = self.geom.preview.filter(|r| r.contains(x, y))?;
+        Some(self.preview_link_at(x - pane.l, y - pane.t).map_or(Area::Preview, Area::PreviewLink))
+    }
+
+    fn editor_area(&self, x: f32, y: f32) -> Area {
+        let g = &self.geom;
         if g.vscroll.contains(x, y) {
-            return Area::VScroll;
+            Area::VScroll
+        } else if g.hscroll.is_some_and(|r| r.contains(x, y)) {
+            Area::HScroll
+        } else if g.gutter.contains(x, y) {
+            Area::Gutter
+        } else if g.text.contains(x, y) {
+            Area::Text
+        } else {
+            Area::None
         }
-        if let Some(h) = g.hscroll
-            && h.contains(x, y)
-        {
-            return Area::HScroll;
-        }
-        if g.gutter.contains(x, y) {
-            return Area::Gutter;
-        }
-        if g.text.contains(x, y) {
-            return Area::Text;
-        }
-        Area::None
     }
 
     pub fn cursor_for(&self, x: f32, y: f32) -> windows::core::PCWSTR {
@@ -112,7 +103,7 @@ impl App {
             return IDC_IBEAM;
         }
         match self.area_at(x, y) {
-            Area::Text | Area::Find(FindButton::FindField | FindButton::ReplaceField | FindButton::GotoField) | Area::Keys(crate::app::keys::KeysHit::Filter) => IDC_IBEAM,
+            Area::Text | Area::Find(FindButton::FindField | FindButton::ReplaceField | FindButton::GotoField) | Area::Keys(KeysHit::Filter) => IDC_IBEAM,
             Area::Divider => IDC_SIZEWE,
             Area::PreviewLink(_) | Area::Status(_) => IDC_HAND,
             Area::Gutter => IDC_ARROW,
@@ -142,4 +133,9 @@ impl App {
         }
         self.view.pos_at(&rope, x - g.l - TEXT_PAD + sx, ly, &m, wrap_cols)
     }
+}
+
+/// The target of the first hit rectangle containing (x, y).
+fn hit_at<T: Copy>(hits: &[(RectF, T)], x: f32, y: f32) -> Option<T> {
+    hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, target)| *target)
 }

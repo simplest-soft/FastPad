@@ -4,84 +4,105 @@ use crate::app::App;
 use crate::app::logic;
 use crate::ui::gfx::{Color, RectF};
 
+/// A tab's title and whether its document has unsaved changes.
+struct TabTitle {
+    text: String,
+    unsaved: bool,
+}
+
 impl App {
     pub(super) fn paint_tabs(&mut self) {
         let bar = self.geom.tab_bar;
         self.surface.fill(bar, self.look.pal.chrome_bg);
         let ui = self.look.fonts.ui.clone();
-        let titles: Vec<(String, bool)> = self.ws.docs.iter().map(|d| (d.title(), d.is_dirty())).collect();
-        let widths: Vec<f32> = titles.iter().map(|(t, _)| self.text_width(t, &ui)).collect();
-        let active = self.ws.docs.active();
-        let preview_button = self.geom.preview_button;
+        let titles: Vec<TabTitle> = self.ws.docs.iter().map(|d| TabTitle { text: d.title(), unsaved: d.is_dirty() }).collect();
+        let widths: Vec<f32> = titles.iter().map(|t| self.text_width(&t.text, &ui)).collect();
         // Right edge of the area for tabs and the new-tab button.
-        let tabs_r = if preview_button.is_some() { bar.r - logic::PREVIEW_BUTTON_W } else { bar.r };
-        let (slots, scroll) = logic::layout_tabs(&widths, tabs_r - bar.l, active, self.tab_scroll);
+        let tabs_r = if self.geom.preview_button.is_some() { bar.r - logic::PREVIEW_BUTTON_W } else { bar.r };
+        let (slots, scroll) = logic::layout_tabs(&widths, tabs_r - bar.l, self.ws.docs.active(), self.tab_scroll);
         self.tab_scroll = scroll;
         let mut closes = Vec::new();
-        let uh = self.look.fonts.ui_m.line_h;
         for (i, s) in slots.iter().enumerate() {
             let r = RectF::new(s.x, bar.t, s.x + s.w, bar.b);
-            if r.r < 0.0 || r.l > tabs_r - logic::NEW_TAB_W {
-                closes.push(RectF::default());
-                continue;
-            }
-            let hover = self.mouse.hover_tab == Some(i);
-            let bg = if i == active {
-                self.look.pal.tab_active_bg
-            } else if hover {
-                self.look.pal.tab_hover_bg
-            } else {
-                self.look.pal.chrome_bg
-            };
-            self.surface.fill(RectF::new(r.l, r.t + 4.0, r.r - 1.0, r.b), bg);
-            if i == active {
-                self.surface.fill(RectF::new(r.l, r.t + 4.0, r.r - 1.0, r.t + 6.0), self.look.pal.accent);
-            } else {
-                self.surface.fill(RectF::new(r.r - 1.0, r.t + 10.0, r.r, r.b - 6.0), self.look.pal.border);
-            }
-            let fg = if i == active { self.look.pal.tab_fg } else { self.look.pal.tab_fg_inactive };
-            let tw = s.w - logic::TAB_PAD * 2.0 - logic::TAB_CLOSE_W;
-            let ty = r.t + 4.0 + (r.h() - 4.0 - uh) / 2.0;
-            self.text_at(&titles[i].0, &ui, r.l + logic::TAB_PAD, ty, tw, fg);
-            // Close button (or the unsaved dot).
-            let cr = RectF::xywh(r.r - logic::TAB_CLOSE_W - 6.0, r.t + 4.0 + (r.h() - 4.0 - 18.0) / 2.0, 18.0, 18.0);
-            let show_close = hover || i == active || !titles[i].1;
-            // A round highlight under the close button while the mouse is on it.
-            let hc = self.mouse.hover_close == Some(i);
-            if hc {
-                self.fill_disc_aa(cr, 8.5, self.look.pal.button_hover, bg);
-            }
-            if titles[i].1 && !(hover || hc) {
-                // A filled circle in the text colour (black on the light theme).
-                self.fill_disc_aa(cr, 4.0, fg, bg);
-            } else if show_close {
-                self.draw_x(cr, fg, if hc { self.look.pal.button_hover } else { bg });
-            }
-            // The target is 24 x 24 DIPs (WCAG 2.5.8), larger than the drawn button.
-            closes.push(RectF::new(cr.l - 3.0, cr.t - 3.0, cr.r + 3.0, cr.b + 3.0));
+            let off_screen = r.r < 0.0 || r.l > tabs_r - logic::NEW_TAB_W;
+            closes.push(if off_screen { RectF::default() } else { self.paint_tab(i, r, &titles[i]) });
         }
-        // New-tab button.
         let end = slots.last().map(|s| s.x + s.w).unwrap_or(0.0).min(tabs_r - logic::NEW_TAB_W);
-        let nb = RectF::xywh(end + 2.0, bar.t + 6.0, logic::NEW_TAB_W - 4.0, bar.h() - 8.0);
-        if self.mouse.hover_new_tab {
-            self.surface.fill(nb, self.look.pal.button_hover);
-        }
-        let (cx, cy) = (nb.l + nb.w() / 2.0, nb.t + nb.h() / 2.0);
-        self.surface.fill(RectF::new(cx - 5.0, cy - 0.5, cx + 5.0, cy + 0.5), self.look.pal.tab_fg);
-        self.surface.fill(RectF::new(cx - 0.5, cy - 5.0, cx + 0.5, cy + 5.0), self.look.pal.tab_fg);
-        if let Some(pb) = preview_button {
-            // Shown pressed while the preview is open.
-            let on = self.doc().preview;
-            if on || self.mouse.hover_preview_button {
-                self.surface.fill(pb, self.look.pal.button_hover);
-            }
-            let c = if on { self.look.pal.accent } else { self.look.pal.tab_fg };
-            self.draw_preview_icon(pb, c);
+        let new_tab = self.paint_new_tab_button(RectF::xywh(end + 2.0, bar.t + 6.0, logic::NEW_TAB_W - 4.0, bar.h() - 8.0));
+        if let Some(pb) = self.geom.preview_button {
+            self.paint_preview_button(pb);
         }
         self.surface.fill(RectF::new(bar.l, bar.b - 1.0, bar.r, bar.b), self.look.pal.border);
         self.geom.tabs = slots;
         self.geom.tab_close = closes;
-        self.geom.new_tab = nb;
+        self.geom.new_tab = new_tab;
+    }
+
+    /// One tab: background, the accent bar (active) or a separator, the title and the close
+    /// button. Returns the close button's target.
+    fn paint_tab(&mut self, i: usize, r: RectF, title: &TabTitle) -> RectF {
+        let pal = &self.look.pal;
+        let active = i == self.ws.docs.active();
+        let hover = self.mouse.hover_tab == Some(i);
+        let bg = if active {
+            pal.tab_active_bg
+        } else if hover {
+            pal.tab_hover_bg
+        } else {
+            pal.chrome_bg
+        };
+        let fg = if active { pal.tab_fg } else { pal.tab_fg_inactive };
+        let (accent, border) = (pal.accent, pal.border);
+        self.surface.fill(RectF::new(r.l, r.t + 4.0, r.r - 1.0, r.b), bg);
+        if active {
+            self.surface.fill(RectF::new(r.l, r.t + 4.0, r.r - 1.0, r.t + 6.0), accent);
+        } else {
+            self.surface.fill(RectF::new(r.r - 1.0, r.t + 10.0, r.r, r.b - 6.0), border);
+        }
+        let ui = self.look.fonts.ui.clone();
+        let ty = r.t + 4.0 + (r.h() - 4.0 - self.look.fonts.ui_m.line_h) / 2.0;
+        self.text_at(&title.text, &ui, r.l + logic::TAB_PAD, ty, r.w() - logic::TAB_PAD * 2.0 - logic::TAB_CLOSE_W, fg);
+        let close = RectF::xywh(r.r - logic::TAB_CLOSE_W - 6.0, r.t + 4.0 + (r.h() - 4.0 - 18.0) / 2.0, 18.0, 18.0);
+        let show_close = hover || active || !title.unsaved;
+        self.paint_tab_close(i, close, title.unsaved && !hover, show_close, (fg, bg));
+        // The target is 24 x 24 DIPs (WCAG 2.5.8), larger than the drawn button.
+        RectF::new(close.l - 3.0, close.t - 3.0, close.r + 3.0, close.b + 3.0)
+    }
+
+    /// The close "x", or the unsaved dot (replaced by the "x" while the mouse is on it), with
+    /// a round highlight while the mouse is on the button.
+    fn paint_tab_close(&mut self, i: usize, r: RectF, unsaved_dot: bool, show_close: bool, (fg, bg): (Color, Color)) {
+        let hover_close = self.mouse.hover_close == Some(i);
+        if hover_close {
+            self.fill_disc_aa(r, 8.5, self.look.pal.button_hover, bg);
+        }
+        if unsaved_dot && !hover_close {
+            // A filled circle in the text colour (black on the light theme).
+            self.fill_disc_aa(r, 4.0, fg, bg);
+        } else if show_close {
+            self.draw_x(r, fg, if hover_close { self.look.pal.button_hover } else { bg });
+        }
+    }
+
+    /// The "+" button after the last tab. Returns its rectangle.
+    fn paint_new_tab_button(&mut self, r: RectF) -> RectF {
+        if self.mouse.hover_new_tab {
+            self.surface.fill(r, self.look.pal.button_hover);
+        }
+        let (cx, cy) = (r.l + r.w() / 2.0, r.t + r.h() / 2.0);
+        self.surface.fill(RectF::new(cx - 5.0, cy - 0.5, cx + 5.0, cy + 0.5), self.look.pal.tab_fg);
+        self.surface.fill(RectF::new(cx - 0.5, cy - 5.0, cx + 0.5, cy + 5.0), self.look.pal.tab_fg);
+        r
+    }
+
+    /// The Markdown preview toggle, shown pressed while the preview is open.
+    fn paint_preview_button(&mut self, r: RectF) {
+        let on = self.doc().preview;
+        if on || self.mouse.hover_preview_button {
+            self.surface.fill(r, self.look.pal.button_hover);
+        }
+        let color = if on { self.look.pal.accent } else { self.look.pal.tab_fg };
+        self.draw_preview_icon(r, color);
     }
 
     /// Covers device pixels of `r` with `c` blended over `bg` by `cover(x, y)` (device-pixel

@@ -174,53 +174,68 @@ impl App {
             self.invalidate();
             return;
         };
-        let n = self.ws.docs.len();
-        let start_tab = self.ws.docs.active();
-        let tabs: Vec<usize> = if self.find.all_tabs {
-            if forward { (0..=n).map(|k| (start_tab + k) % n).collect() } else { (0..=n).map(|k| (start_tab + n - k % n) % n).collect() }
-        } else {
-            vec![start_tab]
-        };
+        let tabs = self.tabs_to_search(forward);
         for (k, &ti) in tabs.iter().enumerate() {
             self.ensure_loaded(ti);
-            let e = &self.ws.docs.as_slice()[ti].editor;
-            let text = e.text();
-            let first = k == 0;
-            let last = k == tabs.len() - 1;
-            let found = if first {
-                let p = e.primary();
-                let wrap = !self.find.all_tabs;
-                if forward {
-                    let from = e.rope.char_to_byte(p.end());
-                    let r = s.find_next(&text, from, wrap);
-                    // Skip an empty match at the caret.
-                    r.filter(|r| !(r.is_empty() && r.start == from && !p.is_empty()))
-                } else {
-                    s.find_prev(&text, e.rope.char_to_byte(p.start()), wrap)
-                }
-            } else if last && self.find.all_tabs {
-                // Back in the starting tab: search the part before the caret (or after, backwards).
-                let p = e.primary();
-                if forward { s.find_next(&text, 0, false).filter(|r| r.start < e.rope.char_to_byte(p.start())) } else { s.find_prev(&text, text.len(), false) }
-            } else if forward {
-                s.find_next(&text, 0, false)
+            let pass = if k == 0 {
+                TabPass::FromCaret
+            } else if k == tabs.len() - 1 && self.find.all_tabs {
+                TabPass::BackToCaret
             } else {
-                s.find_prev(&text, text.len() + 1, false)
+                TabPass::Whole
             };
-            if let Some(r) = found {
-                let a = e.rope.byte_to_char(r.start);
-                let b = e.rope.byte_to_char(r.end);
-                if ti != self.ws.docs.active() {
-                    self.activate(ti);
-                }
-                self.doc_mut().editor.set_caret(a);
-                self.doc_mut().editor.set_selections(vec![Selection::new(a, b)]);
-                self.center_on_caret_if_hidden();
-                self.after_move();
+            if let Some(r) = self.find_in_tab(&s, ti, pass, forward) {
+                self.select_match(ti, r);
                 return;
             }
         }
         self.set_status(format!("\"{}\" was not found.", self.find.find.text()));
+    }
+
+    /// The active tab; in all-tabs mode every tab in the search direction, ending back at the
+    /// active one.
+    fn tabs_to_search(&self, forward: bool) -> Vec<usize> {
+        let n = self.ws.docs.len();
+        let start_tab = self.ws.docs.active();
+        if !self.find.all_tabs {
+            vec![start_tab]
+        } else if forward {
+            (0..=n).map(|k| (start_tab + k) % n).collect()
+        } else {
+            (0..=n).map(|k| (start_tab + n - k % n) % n).collect()
+        }
+    }
+
+    /// The next match in tab `ti` as a byte range.
+    fn find_in_tab(&self, s: &Searcher, ti: usize, pass: TabPass, forward: bool) -> Option<Range<usize>> {
+        let e = &self.ws.docs.as_slice()[ti].editor;
+        let text = e.text();
+        let p = e.primary();
+        match (pass, forward) {
+            (TabPass::FromCaret, true) => {
+                let from = e.rope.char_to_byte(p.end());
+                // Skip an empty match at the caret.
+                s.find_next(&text, from, !self.find.all_tabs).filter(|r| !(r.is_empty() && r.start == from && !p.is_empty()))
+            }
+            (TabPass::FromCaret, false) => s.find_prev(&text, e.rope.char_to_byte(p.start()), !self.find.all_tabs),
+            (TabPass::BackToCaret, true) => s.find_next(&text, 0, false).filter(|r| r.start < e.rope.char_to_byte(p.start())),
+            (TabPass::BackToCaret, false) => s.find_prev(&text, text.len(), false),
+            (TabPass::Whole, true) => s.find_next(&text, 0, false),
+            (TabPass::Whole, false) => s.find_prev(&text, text.len() + 1, false),
+        }
+    }
+
+    /// Selects the match `r` (bytes) of tab `ti`, switching to it.
+    fn select_match(&mut self, ti: usize, r: Range<usize>) {
+        let rope = &self.ws.docs.as_slice()[ti].editor.rope;
+        let (a, b) = (rope.byte_to_char(r.start), rope.byte_to_char(r.end));
+        if ti != self.ws.docs.active() {
+            self.activate(ti);
+        }
+        self.doc_mut().editor.set_caret(a);
+        self.doc_mut().editor.set_selections(vec![Selection::new(a, b)]);
+        self.center_on_caret_if_hidden();
+        self.after_move();
     }
 
     /// Replaces the current match (if selected) and moves to the next one.
@@ -273,4 +288,15 @@ impl App {
         self.after_edit();
         self.set_status(if self.find.all_tabs { format!("Replaced {total} occurrence(s) in {tabs_changed} tab(s).") } else { format!("Replaced {total} occurrence(s).") });
     }
+}
+
+/// Which part of a tab a search step looks at.
+#[derive(Clone, Copy)]
+enum TabPass {
+    /// The starting tab, from the caret (wrapping around unless searching all tabs).
+    FromCaret,
+    /// Another tab, whole.
+    Whole,
+    /// Back in the starting tab (all tabs): the part before the caret, or after it backwards.
+    BackToCaret,
 }

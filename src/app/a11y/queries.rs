@@ -5,7 +5,12 @@ use super::{COMPARE_LEFT, COMPARE_RIGHT, EDITOR, PREVIEW, clip, colorref, utf16_
 use crate::a11y;
 use crate::app::App;
 use crate::app::paint::TEXT_PAD;
+use crate::syntax::{Highlighter, Span};
+use crate::ui::editor_view::{LineEntry, Metrics};
 use crate::ui::gfx::{self, RectF};
+use crate::ui::theme::Palette;
+use ropey::Rope;
+use std::ops::{Range, RangeInclusive};
 
 impl App {
     pub fn a11y_query(&mut self, q: &a11y::Query) -> Option<a11y::Answer> {
@@ -31,42 +36,12 @@ impl App {
         let x0 = g.l + TEXT_PAD - sx;
         let mut out = Vec::new();
         for p in &self.view.placed {
-            let e = &p.entry;
-            let (ls, le) = (p.start_char, p.start_char + e.chars);
+            let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
             // The range touches this line (its line break included).
             if b < ls || a > le || (b == ls && a < b) {
                 continue;
             }
-            let (s, t) = (a.max(ls) - ls, b.min(le) - ls);
-            let top = g.t + p.y;
-            let mut rects = Vec::new();
-            match (&e.layout, e.long) {
-                (Some(l), false) => {
-                    let (u0, u1) = (e.to_u16(s), e.to_u16(t));
-                    if u1 > u0 {
-                        rects.extend(gfx::range_rects(l, u0, u1 - u0).into_iter().map(|r| RectF::new(x0 + r.l, top + r.t, x0 + r.r, top + r.b)));
-                    }
-                }
-                _ if t > s => {
-                    // Long lines are drawn on the monospace grid.
-                    let c = wrap_cols.unwrap_or(usize::MAX);
-                    let mut k = s;
-                    while k < t {
-                        let row = k / c.max(1);
-                        let end = t.min((row + 1).saturating_mul(c));
-                        let (xa, xb) = ((k - row * c) as f32 * m.char_w, (end - row * c) as f32 * m.char_w);
-                        let y = top + row as f32 * m.line_h;
-                        rects.push(RectF::new(x0 + xa, y, x0 + xb, y + m.line_h));
-                        k = end;
-                    }
-                }
-                _ => {}
-            }
-            if rects.is_empty() {
-                // Empty range or line break only: a thin rectangle at the position.
-                let (x, y, h) = crate::ui::editor_view::entry_caret(e, s, &m, wrap_cols, top);
-                rects.push(RectF::new(x0 + x, y, x0 + x + 1.0, y + h));
-            }
+            let rects = line_range_rects(&p.entry, a.max(ls) - ls..b.min(le) - ls, (x0, g.t + p.y), &m, wrap_cols);
             out.extend(rects.into_iter().filter_map(|r| clip(r, g)));
         }
         out
@@ -80,53 +55,14 @@ impl App {
         let id = self.doc().id;
         let rope = self.doc().editor.rope.clone();
         let (a, b) = (a.min(rope.len_chars()), b.min(rope.len_chars()));
-        let mut colours: Vec<u32> = Vec::new();
         let la = rope.char_to_line(a);
         let lb = rope.char_to_line(b).min(la + 2000);
         let hl = if self.settings.syntax_highlighting { self.ws.hl.get_mut(&id) } else { None };
-        if let Some(h) = hl.filter(|h| h.lang != crate::syntax::Lang::Plain) {
-            if !h.catch_up(&rope, la, 2 * 1024 * 1024) {
-                return None;
-            }
-            let st = h.state_at(&rope, la)?;
-            let lines: Vec<String> = (la..=lb).map(|i| rope.line(i).to_string().trim_end_matches(['\r', '\n']).to_string()).collect();
-            let refs: Vec<&str> = lines.iter().map(|x| x.as_str()).collect();
-            let spans = h.highlight_lines(&refs, st);
-            for (i, line) in lines.iter().enumerate() {
-                let mut per = vec![fg; line.chars().count()];
-                let byte_to_char = |bpos: u32| line[..(bpos as usize).min(line.len())].chars().count();
-                for sp in spans.get(i).map(|v| v.as_slice()).unwrap_or_default() {
-                    if sp.tok == crate::syntax::Tok::Normal {
-                        continue;
-                    }
-                    let c = colorref(self.look.pal.tokens[sp.tok as usize]);
-                    for x in per.iter_mut().take(byte_to_char(sp.end)).skip(byte_to_char(sp.start)) {
-                        *x = c;
-                    }
-                }
-                let n = per.len();
-                colours.extend(per);
-                // The line break.
-                colours.extend(std::iter::repeat_n(fg, rope.line(la + i).len_chars() - n));
-            }
-        }
-        // Runs over a..b, characters past the coloured lines in the default colour.
-        let base = rope.line_to_char(la);
-        let colour_at = |p: usize| colours.get(p - base).copied().unwrap_or(fg);
-        let mut runs: Vec<(usize, usize, u32)> = Vec::new();
-        for p in a..b {
-            let c = colour_at(p);
-            match runs.last_mut() {
-                Some(r) if r.2 == c && r.1 == p => r.1 = p + 1,
-                _ => runs.push((p, p + 1, c)),
-            }
-            if p - a > 1_000_000 {
-                // Very large ranges: the rest in one run of the default colour.
-                runs.push((p + 1, b, fg));
-                break;
-            }
-        }
-        Some(runs)
+        let colours = match hl.filter(|h| h.lang != crate::syntax::Lang::Plain) {
+            Some(h) => char_colours(h, &rope, la..=lb, &self.look.pal)?,
+            None => Vec::new(),
+        };
+        Some(colour_runs(&colours, rope.line_to_char(la), a..b, fg))
     }
 
     /// The character of a compare side at a client point (rows on screen).
@@ -235,4 +171,93 @@ impl App {
         }
         out
     }
+}
+
+/// Rectangles of characters `chars` of one line laid out at `origin` (text left, row top).
+/// An empty range (or the line break alone) gives a thin rectangle at the position.
+fn line_range_rects(e: &LineEntry, chars: Range<usize>, (x0, top): (f32, f32), m: &Metrics, wrap_cols: Option<usize>) -> Vec<RectF> {
+    let (s, t) = (chars.start, chars.end);
+    let mut rects = match (&e.layout, e.long) {
+        (Some(l), false) => {
+            let (u0, u1) = (e.to_u16(s), e.to_u16(t));
+            if u1 > u0 { gfx::range_rects(l, u0, u1 - u0).into_iter().map(|r| RectF::new(x0 + r.l, top + r.t, x0 + r.r, top + r.b)).collect() } else { Vec::new() }
+        }
+        _ if t > s => grid_rects(chars, (x0, top), m, wrap_cols),
+        _ => Vec::new(),
+    };
+    if rects.is_empty() {
+        let (x, y, h) = crate::ui::editor_view::entry_caret(e, s, m, wrap_cols, top);
+        rects.push(RectF::new(x0 + x, y, x0 + x + 1.0, y + h));
+    }
+    rects
+}
+
+/// Rectangles of characters of a long line, which is drawn on the monospace grid (in rows of
+/// `wrap_cols` characters when wrapping).
+fn grid_rects(chars: Range<usize>, (x0, top): (f32, f32), m: &Metrics, wrap_cols: Option<usize>) -> Vec<RectF> {
+    let c = wrap_cols.unwrap_or(usize::MAX);
+    let mut rects = Vec::new();
+    let mut k = chars.start;
+    while k < chars.end {
+        let row = k / c.max(1);
+        let end = chars.end.min((row + 1).saturating_mul(c));
+        let (xa, xb) = ((k - row * c) as f32 * m.char_w, (end - row * c) as f32 * m.char_w);
+        let y = top + row as f32 * m.line_h;
+        rects.push(RectF::new(x0 + xa, y, x0 + xb, y + m.line_h));
+        k = end;
+    }
+    rects
+}
+
+/// The colour of every character of `lines` (line breaks in the default colour), from the
+/// syntax highlighter. None while it has not reached the first line yet.
+fn char_colours(h: &mut Highlighter, rope: &Rope, lines: RangeInclusive<usize>, pal: &Palette) -> Option<Vec<u32>> {
+    let (la, fg) = (*lines.start(), colorref(pal.fg));
+    if !h.catch_up(rope, la, 2 * 1024 * 1024) {
+        return None;
+    }
+    let state = h.state_at(rope, la)?;
+    let texts: Vec<String> = lines.map(|i| rope.line(i).to_string().trim_end_matches(['\r', '\n']).to_string()).collect();
+    let refs: Vec<&str> = texts.iter().map(|x| x.as_str()).collect();
+    let spans = h.highlight_lines(&refs, state);
+    let mut colours = Vec::new();
+    for (i, line) in texts.iter().enumerate() {
+        let per = line_colours(line, spans.get(i).map(|v| v.as_slice()).unwrap_or_default(), pal);
+        let n = per.len();
+        colours.extend(per);
+        colours.extend(std::iter::repeat_n(fg, rope.line(la + i).len_chars() - n));
+    }
+    Some(colours)
+}
+
+/// The colour of each character of a line from its syntax spans (byte ranges).
+fn line_colours(line: &str, spans: &[Span], pal: &Palette) -> Vec<u32> {
+    let mut per = vec![colorref(pal.fg); line.chars().count()];
+    let byte_to_char = |bpos: u32| line[..(bpos as usize).min(line.len())].chars().count();
+    for sp in spans.iter().filter(|sp| sp.tok != crate::syntax::Tok::Normal) {
+        let c = colorref(pal.tokens[sp.tok as usize]);
+        for x in per.iter_mut().take(byte_to_char(sp.end)).skip(byte_to_char(sp.start)) {
+            *x = c;
+        }
+    }
+    per
+}
+
+/// Runs of equal colour over `chars`; `colours` starts at char `base`, and characters past it
+/// are in the default colour. Very large ranges end in one run of the default colour.
+fn colour_runs(colours: &[u32], base: usize, chars: Range<usize>, fg: u32) -> Vec<(usize, usize, u32)> {
+    let colour_at = |p: usize| colours.get(p - base).copied().unwrap_or(fg);
+    let mut runs: Vec<(usize, usize, u32)> = Vec::new();
+    for p in chars.clone() {
+        let c = colour_at(p);
+        match runs.last_mut() {
+            Some(r) if r.2 == c && r.1 == p => r.1 = p + 1,
+            _ => runs.push((p, p + 1, c)),
+        }
+        if p - chars.start > 1_000_000 {
+            runs.push((p + 1, chars.end, fg));
+            break;
+        }
+    }
+    runs
 }

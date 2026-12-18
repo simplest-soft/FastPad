@@ -6,70 +6,102 @@ use crate::syntax::{Lang, Span, Tok, lex_line};
 /// Block scalars (YAML `|`/`>`) and continuation lines keep their relative indentation.
 pub fn indent_structure(text: &str, unit: &str, yaml: bool) -> String {
     let unit = if yaml && unit.contains('\t') { "  " } else { unit };
-    let mut out = String::new();
-    let mut stack: Vec<usize> = vec![0];
-    let mut block: Option<(usize, usize, usize)> = None; // (parent indent, new base, first content indent)
-    let mut in_triple: Option<&str> = None;
+    let mut r = Restructure { unit, yaml, out: String::new(), stack: vec![0], block: None, in_triple: None };
     // A final line ending does not start another (empty) line.
     let body = text.strip_suffix('\n').unwrap_or(text);
     for line in body.split('\n') {
-        let line = line.trim_end_matches('\r');
-        let expanded = line.replacen('\t', "    ", line.len() - line.trim_start().len());
-        let t = expanded.trim_start();
-        let ind = expanded.len() - t.len();
-        if let Some(q) = in_triple {
-            out.push_str(line.trim_end());
-            out.push('\n');
-            if line.matches(q).count() % 2 == 1 {
-                in_triple = None;
-            }
-            continue;
-        }
-        if t.is_empty() {
-            out.push('\n');
-            continue;
-        }
-        if let Some((parent, base, first)) = &mut block {
-            if ind > *parent {
-                if *first == usize::MAX {
-                    *first = ind;
-                }
-                let extra = ind.saturating_sub(*first);
-                out.push_str(&" ".repeat(*base + extra));
-                out.push_str(t.trim_end());
-                out.push('\n');
-                continue;
-            }
-            block = None;
-        }
-        while stack.len() > 1 && *stack.last().unwrap() > ind {
-            stack.pop();
-        }
-        if *stack.last().unwrap() < ind {
-            stack.push(ind);
-        }
-        let level = stack.len() - 1;
-        let new_ind = unit.repeat(level);
-        out.push_str(&new_ind);
-        out.push_str(t.trim_end());
-        out.push('\n');
-        if yaml {
-            let code = t.split(" #").next().unwrap_or(t).trim_end();
-            if code.ends_with('|') || code.ends_with('>') || code.ends_with("|-") || code.ends_with(">-") || code.ends_with("|+") || code.ends_with(">+") {
-                block = Some((ind, new_ind.len() + unit.len(), usize::MAX));
-            }
-        } else {
-            for q in ["\"\"\"", "'''"] {
-                if t.matches(q).count() % 2 == 1 {
-                    in_triple = Some(q);
-                }
-            }
-        }
+        r.line(line.trim_end_matches('\r'));
     }
+    let mut out = r.out;
     if out.ends_with('\n') && !text.ends_with('\n') {
         out.pop();
     }
     out
+}
+
+/// A YAML block scalar being copied: (parent indent, its new indent, indent of its first
+/// content line, once seen).
+type BlockScalar = (usize, usize, usize);
+
+struct Restructure<'a> {
+    unit: &'a str,
+    yaml: bool,
+    out: String,
+    /// Original indents of the enclosing levels.
+    stack: Vec<usize>,
+    block: Option<BlockScalar>,
+    /// The quotes of a Python triple-quoted string left open.
+    in_triple: Option<&'static str>,
+}
+
+impl Restructure<'_> {
+    fn line(&mut self, line: &str) {
+        let expanded = line.replacen('\t', "    ", line.len() - line.trim_start().len());
+        let t = expanded.trim_start();
+        let ind = expanded.len() - t.len();
+        if let Some(q) = self.in_triple {
+            self.push_line("", line.trim_end());
+            if line.matches(q).count() % 2 == 1 {
+                self.in_triple = None;
+            }
+        } else if t.is_empty() {
+            self.out.push('\n');
+        } else if !self.block_scalar_line(ind, t) {
+            let new_ind = self.unit.repeat(self.level_of(ind));
+            self.push_line(&new_ind, t.trim_end());
+            self.note_openers(t, ind, new_ind.len());
+        }
+    }
+
+    fn push_line(&mut self, indent: &str, text: &str) {
+        self.out.push_str(indent);
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// Copies a line of a block scalar with its indent relative to the first one. False when
+    /// the line is not in one (which ends it).
+    fn block_scalar_line(&mut self, ind: usize, t: &str) -> bool {
+        let Some((parent, base, first)) = &mut self.block else { return false };
+        if ind <= *parent {
+            self.block = None;
+            return false;
+        }
+        if *first == usize::MAX {
+            *first = ind;
+        }
+        let pad = " ".repeat(*base + ind.saturating_sub(*first));
+        self.push_line(&pad, t.trim_end());
+        true
+    }
+
+    /// The level of a line with original indent `ind`: deeper than the enclosing one opens a
+    /// level, shallower closes levels.
+    fn level_of(&mut self, ind: usize) -> usize {
+        while self.stack.len() > 1 && *self.stack.last().unwrap() > ind {
+            self.stack.pop();
+        }
+        if *self.stack.last().unwrap() < ind {
+            self.stack.push(ind);
+        }
+        self.stack.len() - 1
+    }
+
+    /// Notes a YAML block scalar header or an unclosed Python triple-quoted string.
+    fn note_openers(&mut self, t: &str, ind: usize, new_ind: usize) {
+        if self.yaml {
+            let code = t.split(" #").next().unwrap_or(t).trim_end();
+            if ["|", ">", "|-", ">-", "|+", ">+"].iter().any(|h| code.ends_with(h)) {
+                self.block = Some((ind, new_ind + self.unit.len(), usize::MAX));
+            }
+        } else {
+            for q in ["\"\"\"", "'''"] {
+                if t.matches(q).count() % 2 == 1 {
+                    self.in_triple = Some(q);
+                }
+            }
+        }
+    }
 }
 
 /// Reindents a brace language: depth from `{[(` outside strings and comments. Lines inside
@@ -86,30 +118,7 @@ pub fn reindent_braces(lang: Lang, text: &str, unit: &str) -> String {
         spans.clear();
         state = lex_line(lang, line, state, &mut spans);
         let t = line.trim();
-        let code_at = |pos: usize| -> bool { !spans.iter().any(|s| (s.start as usize) <= pos && pos < s.end as usize && matches!(s.tok, Tok::String | Tok::Comment)) };
-        // Count brackets in code.
-        let mut opens = 0i32;
-        let mut leading_closes = 0i32;
-        let mut seen_code = false;
-        for (i, c) in line.char_indices() {
-            if !code_at(i) {
-                if !c.is_whitespace() {
-                    seen_code = true;
-                }
-                continue;
-            }
-            match c {
-                '{' | '[' | '(' => opens += 1,
-                '}' | ']' | ')' => {
-                    if !seen_code {
-                        leading_closes += 1;
-                    }
-                    opens -= 1;
-                }
-                c if !c.is_whitespace() => seen_code = true,
-                _ => {}
-            }
-        }
+        let (opens, leading_closes) = bracket_counts(line, &spans);
         // The CSS lexer keeps its brace depth in the state; only bit 0 means "in a comment".
         let inside = if lang == Lang::Css { start_state & 1 != 0 } else { start_state != 0 };
         if inside || t.is_empty() {
@@ -118,9 +127,7 @@ pub fn reindent_braces(lang: Lang, text: &str, unit: &str) -> String {
         } else if t.starts_with('#') && matches!(lang, Lang::C | Lang::Cpp | Lang::CSharp) {
             out.push_str(t);
         } else {
-            let d = (depth - leading_closes).max(0) as usize;
-            // Continuation of a block comment line (" * ...") keeps one space.
-            out.push_str(&unit.repeat(d));
+            out.push_str(&unit.repeat((depth - leading_closes).max(0) as usize));
             out.push_str(t);
         }
         depth = (depth + opens).max(0);
@@ -129,4 +136,31 @@ pub fn reindent_braces(lang: Lang, text: &str, unit: &str) -> String {
         }
     }
     out
+}
+
+/// Brackets in the code of a line (not in strings or comments): opened minus closed, and
+/// the closing ones before any other code.
+fn bracket_counts(line: &str, spans: &[Span]) -> (i32, i32) {
+    let code_at = |pos: usize| !spans.iter().any(|s| (s.start as usize) <= pos && pos < s.end as usize && matches!(s.tok, Tok::String | Tok::Comment));
+    let mut opens = 0i32;
+    let mut leading_closes = 0i32;
+    let mut seen_code = false;
+    for (i, c) in line.char_indices() {
+        if !code_at(i) {
+            seen_code |= !c.is_whitespace();
+            continue;
+        }
+        match c {
+            '{' | '[' | '(' => opens += 1,
+            '}' | ']' | ')' => {
+                if !seen_code {
+                    leading_closes += 1;
+                }
+                opens -= 1;
+            }
+            c if !c.is_whitespace() => seen_code = true,
+            _ => {}
+        }
+    }
+    (opens, leading_closes)
 }

@@ -36,71 +36,92 @@ impl Decoder {
             bytes = &joined;
         }
         if self.skip_bom {
-            let bom = self.enc.bom();
-            if bytes.len() < bom.len() && !last && bom.starts_with(bytes) {
-                self.pending = bytes.to_vec();
-                return Ok(&self.buf);
+            match self.strip_bom(bytes, last) {
+                Some(rest) => bytes = rest,
+                None => return Ok(&self.buf),
             }
-            if !bom.is_empty() && bytes.starts_with(bom) {
-                bytes = &bytes[bom.len()..];
-            }
-            self.skip_bom = false;
         }
         match self.enc {
-            Encoding::Utf8 | Encoding::Utf8Bom => match std::str::from_utf8(bytes) {
-                Ok(s) => self.buf.push_str(s),
-                Err(e) => {
-                    if e.error_len().is_some() || last {
-                        return Err(InvalidUtf8);
-                    }
-                    let ok = e.valid_up_to();
-                    // SAFETY-free: the prefix is valid by construction.
-                    self.buf.push_str(std::str::from_utf8(&bytes[..ok]).unwrap());
-                    self.pending = bytes[ok..].to_vec();
-                }
-            },
+            Encoding::Utf8 | Encoding::Utf8Bom => self.decode_utf8(bytes, last)?,
             Encoding::Windows1252 => {
                 self.buf.reserve(bytes.len());
                 self.buf.extend(bytes.iter().map(|&b| cp1252_decode_byte(b)));
             }
-            _ => {
-                let be = self.enc.big_endian();
-                let even = bytes.len() & !1;
-                self.buf.reserve(even / 2);
-                for &pair in bytes[..even].as_chunks::<2>().0 {
-                    let u = if be { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) };
-                    match (self.high_surrogate.take(), u) {
-                        (Some(h), 0xDC00..=0xDFFF) => {
-                            let c = 0x10000 + (((h as u32) - 0xD800) << 10) + ((u as u32) - 0xDC00);
-                            self.buf.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
-                        }
-                        (h, 0xD800..=0xDBFF) => {
-                            if h.is_some() {
-                                self.buf.push('\u{FFFD}');
-                            }
-                            self.high_surrogate = Some(u);
-                        }
-                        (h, _) => {
-                            if h.is_some() {
-                                self.buf.push('\u{FFFD}');
-                            }
-                            self.buf.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
-                        }
-                    }
-                }
-                if even < bytes.len() {
-                    if last {
-                        self.buf.push('\u{FFFD}');
-                    } else {
-                        self.pending = bytes[even..].to_vec();
-                    }
-                }
-                if last && self.high_surrogate.take().is_some() {
-                    self.buf.push('\u{FFFD}');
-                }
-            }
+            _ => self.decode_utf16(bytes, last),
         }
         Ok(&self.buf)
+    }
+
+    /// The bytes after the encoding's byte order mark, if they start with it. None while the
+    /// chunk is a prefix of the mark (kept until more bytes come).
+    fn strip_bom<'b>(&mut self, bytes: &'b [u8], last: bool) -> Option<&'b [u8]> {
+        let bom = self.enc.bom();
+        if bytes.len() < bom.len() && !last && bom.starts_with(bytes) {
+            self.pending = bytes.to_vec();
+            return None;
+        }
+        self.skip_bom = false;
+        Some(if !bom.is_empty() && bytes.starts_with(bom) { &bytes[bom.len()..] } else { bytes })
+    }
+
+    /// UTF-8; an incomplete sequence at the end of a chunk waits for the next one.
+    fn decode_utf8(&mut self, bytes: &[u8], last: bool) -> Result<(), InvalidUtf8> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => self.buf.push_str(s),
+            Err(e) => {
+                if e.error_len().is_some() || last {
+                    return Err(InvalidUtf8);
+                }
+                let ok = e.valid_up_to();
+                // SAFETY-free: the prefix is valid by construction.
+                self.buf.push_str(std::str::from_utf8(&bytes[..ok]).unwrap());
+                self.pending = bytes[ok..].to_vec();
+            }
+        }
+        Ok(())
+    }
+
+    /// UTF-16 (byte order from the encoding). Unpaired surrogates become U+FFFD; an odd byte
+    /// at the end of a chunk waits for the next one.
+    fn decode_utf16(&mut self, bytes: &[u8], last: bool) {
+        let be = self.enc.big_endian();
+        let even = bytes.len() & !1;
+        self.buf.reserve(even / 2);
+        for &pair in bytes[..even].as_chunks::<2>().0 {
+            self.push_utf16_unit(if be { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) });
+        }
+        if even < bytes.len() {
+            if last {
+                self.buf.push('\u{FFFD}');
+            } else {
+                self.pending = bytes[even..].to_vec();
+            }
+        }
+        if last && self.high_surrogate.take().is_some() {
+            self.buf.push('\u{FFFD}');
+        }
+    }
+
+    #[inline]
+    fn push_utf16_unit(&mut self, u: u16) {
+        match (self.high_surrogate.take(), u) {
+            (Some(h), 0xDC00..=0xDFFF) => {
+                let c = 0x10000 + (((h as u32) - 0xD800) << 10) + ((u as u32) - 0xDC00);
+                self.buf.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+            }
+            (h, 0xD800..=0xDBFF) => {
+                if h.is_some() {
+                    self.buf.push('\u{FFFD}');
+                }
+                self.high_surrogate = Some(u);
+            }
+            (h, _) => {
+                if h.is_some() {
+                    self.buf.push('\u{FFFD}');
+                }
+                self.buf.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+            }
+        }
     }
 }
 

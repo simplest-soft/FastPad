@@ -41,43 +41,41 @@ impl TextInput {
             VK_RIGHT => self.ed.move_carets(if ctrl { Motion::WordRight } else { Motion::Right }, shift),
             VK_HOME => self.ed.move_carets(Motion::DocStart, shift),
             VK_END => self.ed.move_carets(Motion::DocEnd, shift),
-            VK_BACK => {
-                if ctrl {
-                    self.ed.delete_word(false)
-                } else {
-                    self.ed.backspace()
+            VK_BACK if ctrl => self.ed.delete_word(false),
+            VK_BACK => self.ed.backspace(),
+            VK_DELETE if ctrl => self.ed.delete_word(true),
+            VK_DELETE => self.ed.delete_forward(),
+            _ if ctrl => match vk as u8 {
+                b'A' => self.ed.select_all(),
+                b'C' => self.copy_to_clipboard(hwnd, false),
+                b'X' => self.copy_to_clipboard(hwnd, true),
+                b'V' => self.paste_first_line(hwnd),
+                b'Z' => {
+                    self.ed.undo();
                 }
-            }
-            VK_DELETE => {
-                if ctrl {
-                    self.ed.delete_word(true)
-                } else {
-                    self.ed.delete_forward()
+                b'Y' => {
+                    self.ed.redo();
                 }
-            }
-            _ if ctrl && vk == b'A' as u16 => self.ed.select_all(),
-            _ if ctrl && (vk == b'C' as u16 || vk == b'X' as u16) => {
-                let t = self.ed.selected_text("");
-                // Cut removes the text only once it is on the clipboard.
-                if !t.is_empty() && crate::platform::clipboard_set(hwnd, &t) && vk == b'X' as u16 {
-                    self.ed.replace_selections(EditKind::Other, |_, _| String::new());
-                }
-            }
-            _ if ctrl && vk == b'V' as u16 => {
-                if let Some(t) = crate::platform::clipboard_get(hwnd) {
-                    let t: String = t.lines().next().unwrap_or("").to_string();
-                    self.ed.insert(&t);
-                }
-            }
-            _ if ctrl && vk == b'Z' as u16 => {
-                self.ed.undo();
-            }
-            _ if ctrl && vk == b'Y' as u16 => {
-                self.ed.redo();
-            }
+                _ => return InputEvent::None,
+            },
             _ => return InputEvent::None,
         }
         if self.ed.version != v { InputEvent::Changed } else { InputEvent::Moved }
+    }
+
+    /// Copies the selection; a cut removes the text only once it is on the clipboard.
+    fn copy_to_clipboard(&mut self, hwnd: HWND, cut: bool) {
+        let t = self.ed.selected_text("");
+        if !t.is_empty() && crate::platform::clipboard_set(hwnd, &t) && cut {
+            self.ed.replace_selections(EditKind::Other, |_, _| String::new());
+        }
+    }
+
+    /// A field holds one line: only the clipboard's first line is pasted.
+    fn paste_first_line(&mut self, hwnd: HWND) {
+        if let Some(t) = crate::platform::clipboard_get(hwnd) {
+            self.ed.insert(t.lines().next().unwrap_or(""));
+        }
     }
 
     pub fn char(&mut self, c: char) -> InputEvent {

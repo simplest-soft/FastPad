@@ -191,13 +191,25 @@ impl Connection {
         if rc != SQLITE_OK {
             return Err(Error(self.errmsg()));
         }
-        struct Guard(Stmt, &'static Api);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                unsafe { (self.1.finalize)(self.0) };
-            }
-        }
         let _g = Guard(stmt, api);
+        self.bind(api, stmt, params)?;
+        let mut rows = Vec::new();
+        loop {
+            let rc = unsafe { (api.step)(stmt) };
+            if rc == SQLITE_DONE {
+                break;
+            }
+            if rc != SQLITE_ROW {
+                return Err(Error(self.errmsg()));
+            }
+            let row = unsafe { read_row(api, stmt) };
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Binds the parameters of a prepared statement (`?1`, `?2`, ...).
+    fn bind(&self, api: &Api, stmt: Stmt, params: &[Value]) -> Result<()> {
         for (i, p) in params.iter().enumerate() {
             let idx = (i + 1) as c_int;
             let rc = unsafe {
@@ -212,32 +224,7 @@ impl Connection {
                 return Err(Error(self.errmsg()));
             }
         }
-        let mut rows = Vec::new();
-        loop {
-            let rc = unsafe { (api.step)(stmt) };
-            if rc == SQLITE_DONE {
-                break;
-            }
-            if rc != SQLITE_ROW {
-                return Err(Error(self.errmsg()));
-            }
-            let n = unsafe { (api.column_count)(stmt) } as usize;
-            let mut row = Vec::with_capacity(n);
-            for i in 0..n as c_int {
-                let t = unsafe { (api.column_type)(stmt, i) };
-                row.push(unsafe {
-                    match t {
-                        1 => Col::Int((api.column_int64)(stmt, i)),
-                        3 => Col::Text(String::from_utf8_lossy(col_bytes((api.column_text)(stmt, i), (api.column_bytes)(stmt, i))).into_owned()),
-                        4 => Col::Blob(col_bytes((api.column_blob)(stmt, i) as *const u8, (api.column_bytes)(stmt, i)).to_vec()),
-                        SQLITE_NULL => Col::Null,
-                        _ => Col::Int((api.column_int64)(stmt, i)),
-                    }
-                });
-            }
-            rows.push(row);
-        }
-        Ok(rows)
+        Ok(())
     }
 
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<()> {
@@ -258,4 +245,35 @@ impl Drop for Connection {
 /// `p` must be null or point to `n` readable bytes that outlive the result.
 unsafe fn col_bytes<'a>(p: *const u8, n: c_int) -> &'a [u8] {
     if p.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(p, n as usize) } }
+}
+
+/// Finalizes a prepared statement when dropped.
+struct Guard(Stmt, &'static Api);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe { (self.1.finalize)(self.0) };
+    }
+}
+
+/// The columns of the current row of a statement.
+///
+/// # Safety
+/// `stmt` is a live statement positioned on a row (`sqlite3_step` returned `SQLITE_ROW`).
+unsafe fn read_row(api: &Api, stmt: Stmt) -> Vec<Col> {
+    let n = unsafe { (api.column_count)(stmt) } as usize;
+    let mut row = Vec::with_capacity(n);
+    for i in 0..n as c_int {
+        let t = unsafe { (api.column_type)(stmt, i) };
+        row.push(unsafe {
+            match t {
+                1 => Col::Int((api.column_int64)(stmt, i)),
+                3 => Col::Text(String::from_utf8_lossy(col_bytes((api.column_text)(stmt, i), (api.column_bytes)(stmt, i))).into_owned()),
+                4 => Col::Blob(col_bytes((api.column_blob)(stmt, i) as *const u8, (api.column_bytes)(stmt, i)).to_vec()),
+                SQLITE_NULL => Col::Null,
+                _ => Col::Int((api.column_int64)(stmt, i)),
+            }
+        });
+    }
+    row
 }

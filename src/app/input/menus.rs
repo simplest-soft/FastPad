@@ -106,65 +106,35 @@ impl App {
         }
     }
 
+    /// A status bar item: a menu of its choices, or its command.
     pub(in crate::app) fn status_click(&mut self, k: StatusKind) {
-        let items: Vec<Option<Command>> = match k {
-            StatusKind::Encoding => vec![
-                Some(Command::EncUtf8),
-                Some(Command::EncUtf8Bom),
-                Some(Command::EncUtf16Le),
-                Some(Command::EncUtf16Be),
-                Some(Command::EncAnsi),
-                None,
-                Some(Command::ReopenUtf8),
-                Some(Command::ReopenUtf16Le),
-                Some(Command::ReopenUtf16Be),
-                Some(Command::ReopenAnsi),
-            ],
-            StatusKind::LineEnding => vec![Some(Command::EolCrlf), Some(Command::EolLf), Some(Command::EolCr)],
-            StatusKind::Indent => vec![
-                Some(Command::IndentSpaces),
-                Some(Command::IndentTabs),
-                None,
-                Some(Command::IndentSize2),
-                Some(Command::IndentSize3),
-                Some(Command::IndentSize4),
-                Some(Command::IndentSize8),
-                None,
-                Some(Command::IndentDetect),
-                Some(Command::IndentDefault),
-                None,
-                Some(Command::FormatDocument),
-                Some(Command::Reindent),
-                Some(Command::TabsToSpaces),
-                Some(Command::SpacesToTabs),
-            ],
-            StatusKind::Wrap => {
-                self.exec(Command::WordWrap);
-                return;
-            }
-            StatusKind::Position => {
-                self.exec(Command::GoToLine);
-                return;
-            }
-            StatusKind::Language => {
-                let menu = crate::ui::menu::build_language_popup(&self.keymap);
-                crate::ui::menu::update_states(menu, &|id| self.menu_checked(id), &|id| self.menu_enabled(id));
-                let mut pt = windows::Win32::Foundation::POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
+        match k {
+            StatusKind::Wrap => self.exec(Command::WordWrap),
+            StatusKind::Position => self.exec(Command::GoToLine),
+            StatusKind::Language => self.language_popup(),
+            _ => {
+                if let Some(items) = status_menu_items(k) {
+                    self.popup_commands(&items);
                 }
-                let id = platform::track_popup(self.hwnd, menu, pt.x, pt.y);
-                unsafe {
-                    let _ = DestroyMenu(menu);
-                }
-                if id != 0 {
-                    self.on_menu_command(id as u16);
-                }
-                return;
             }
-            _ => return,
-        };
-        self.popup_commands(&items);
+        }
+    }
+
+    /// The language menu at the mouse pointer.
+    fn language_popup(&mut self) {
+        let menu = crate::ui::menu::build_language_popup(&self.keymap);
+        crate::ui::menu::update_states(menu, &|id| self.menu_checked(id), &|id| self.menu_enabled(id));
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let id = platform::track_popup(self.hwnd, menu, pt.x, pt.y);
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+        if id != 0 {
+            self.on_menu_command(id as u16);
+        }
     }
 
     /// Writes one key of settings.json, keeping the rest of the file (and comments) intact
@@ -178,4 +148,43 @@ impl App {
             self.set_status(format!("Cannot save settings: {e}"));
         }
     }
+}
+
+/// The choices offered by a status bar item's menu (None separates groups).
+fn status_menu_items(k: StatusKind) -> Option<Vec<Option<Command>>> {
+    use Command::*;
+    let items = match k {
+        StatusKind::Encoding => vec![
+            Some(EncUtf8),
+            Some(EncUtf8Bom),
+            Some(EncUtf16Le),
+            Some(EncUtf16Be),
+            Some(EncAnsi),
+            None,
+            Some(ReopenUtf8),
+            Some(ReopenUtf16Le),
+            Some(ReopenUtf16Be),
+            Some(ReopenAnsi),
+        ],
+        StatusKind::LineEnding => vec![Some(EolCrlf), Some(EolLf), Some(EolCr)],
+        StatusKind::Indent => vec![
+            Some(IndentSpaces),
+            Some(IndentTabs),
+            None,
+            Some(IndentSize2),
+            Some(IndentSize3),
+            Some(IndentSize4),
+            Some(IndentSize8),
+            None,
+            Some(IndentDetect),
+            Some(IndentDefault),
+            None,
+            Some(FormatDocument),
+            Some(Reindent),
+            Some(TabsToSpaces),
+            Some(SpacesToTabs),
+        ],
+        _ => return None,
+    };
+    Some(items)
 }

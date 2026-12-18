@@ -1,7 +1,10 @@
 //! Mouse moves: drags (tabs, divider, scroll bars, selections), hover, column and auto-scroll.
 
 use super::{Area, SelectMode};
+use crate::app::compare::CompareButton;
+use crate::app::find::FindButton;
 use crate::app::logic;
+use crate::app::logic::StatusKind;
 use crate::app::paint::TEXT_PAD;
 use crate::app::{App, TIMER_AUTOSCROLL};
 use crate::editor::Selection;
@@ -9,170 +12,192 @@ use crate::editor::movement;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-impl App {
-    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
-        self.mouse.pos = (x, y);
-        if let Some((i, sx, moved)) = self.mouse.drag_tab {
-            if moved || (x - sx).abs() > 6.0 {
-                self.mouse.drag_tab = Some((i, sx, true));
-                let to = logic::drop_index(&self.geom.tabs, i, x);
-                if to != i {
-                    self.ws.docs.move_tab(i, to);
-                    self.mouse.drag_tab = Some((to, x, true));
-                    self.schedule_checkpoint();
-                    self.invalidate();
-                }
-            }
-            return;
-        }
-        if self.mouse.dragging_divider {
-            let w = self.client.0;
-            let frac = ((w - x) / w).clamp(0.15, 0.85);
-            self.settings.markdown_preview_width = frac;
-            self.preview.invalidate();
-            self.invalidate();
-            return;
-        }
-        if self.mouse.dragging_compare_scroll {
-            self.compare_scroll_to_y(y);
-            return;
-        }
-        if let Some(off) = self.mouse.dragging_vscroll {
-            let track = self.geom.vscroll;
-            let total = self.max_scroll();
-            let visible = self.visible_lines() as f64;
-            let thumb = Self::vthumb(track, 0.0, total, visible);
-            let range = (track.h() - thumb.h()).max(1.0);
-            let t = ((y - off - track.t) / range).clamp(0.0, 1.0) as f64;
-            self.set_scroll((t * total).round());
-            return;
-        }
-        if let Some(off) = self.mouse.dragging_hscroll {
-            let Some(track) = self.geom.hscroll else { return };
-            let content = self.view.max_width + TEXT_PAD * 2.0 + self.look.fonts.m.char_w * 4.0;
-            let thumb = Self::hthumb(track, 0.0, content, self.geom.text.w());
-            let range = (track.w() - thumb.w()).max(1.0);
-            let t = ((x - off - track.l) / range).clamp(0.0, 1.0);
-            self.set_scroll_x(t * (content - self.geom.text.w()).max(0.0));
-            return;
-        }
-        if self.mouse.selecting {
-            self.extend_drag(x, y);
-            let t = self.geom.text;
-            if y < t.t || y > t.b || (!self.wrap_on() && (x < t.l || x > t.r)) {
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_AUTOSCROLL, 30, None);
-                }
-            }
-            return;
-        }
-        // Hover state.
-        let area = self.area_at(x, y);
-        let (ht, hc, hn, hv, hh, hs, hcmp, hf) = (
-            match area {
+/// Which control the mouse is over, as painted (the shortcuts editor keeps its own).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct HoverState {
+    tab: Option<usize>,
+    tab_close: Option<usize>,
+    new_tab: bool,
+    preview_button: bool,
+    vscroll: bool,
+    hscroll: bool,
+    status: Option<StatusKind>,
+    compare: Option<CompareButton>,
+    find: Option<FindButton>,
+    preview_link: Option<usize>,
+}
+
+impl HoverState {
+    fn over(area: Area) -> HoverState {
+        HoverState {
+            tab: match area {
                 Area::Tab(i) | Area::TabClose(i) => Some(i),
                 _ => None,
             },
-            match area {
-                Area::TabClose(i) => Some(i),
-                _ => None,
-            },
-            area == Area::NewTab,
-            area == Area::VScroll,
-            area == Area::HScroll,
-            match area {
-                Area::Status(k) => Some(k),
-                _ => None,
-            },
-            match area {
-                Area::CompareButton(b) => Some(b),
-                _ => None,
-            },
-            match area {
-                Area::Find(b) => Some(b),
-                _ => None,
-            },
-        );
-        let hp = area == Area::PreviewButton;
-        let hk = match area {
-            Area::Keys(h) => Some(h),
-            _ => None,
-        };
-        if let Some(p) = self.keys.as_mut()
-            && p.hover != hk
-        {
-            p.hover = hk;
-            self.invalidate();
+            tab_close: if let Area::TabClose(i) = area { Some(i) } else { None },
+            new_tab: area == Area::NewTab,
+            preview_button: area == Area::PreviewButton,
+            vscroll: area == Area::VScroll,
+            hscroll: area == Area::HScroll,
+            status: if let Area::Status(k) = area { Some(k) } else { None },
+            compare: if let Area::CompareButton(b) = area { Some(b) } else { None },
+            find: if let Area::Find(b) = area { Some(b) } else { None },
+            preview_link: if let Area::PreviewLink(i) = area { Some(i) } else { None },
         }
-        let hl = match area {
-            Area::PreviewLink(i) => Some(i),
-            _ => None,
-        };
-        let m = &self.mouse;
-        if (ht, hc, hn, hp, hv, hh, hs, hcmp, hf, hl)
-            != (
-                m.hover_tab,
-                m.hover_close,
-                m.hover_new_tab,
-                m.hover_preview_button,
-                m.hover_vscroll,
-                m.hover_hscroll,
-                m.hover_status,
-                m.hover_compare,
-                self.find.hover,
-                self.preview.hover_link,
-            )
-        {
-            self.mouse.hover_tab = ht;
-            self.mouse.hover_close = hc;
-            self.mouse.hover_new_tab = hn;
-            self.mouse.hover_preview_button = hp;
-            self.mouse.hover_vscroll = hv;
-            self.mouse.hover_hscroll = hh;
-            self.mouse.hover_status = hs;
-            self.mouse.hover_compare = hcmp;
-            self.find.hover = hf;
-            self.preview.hover_link = hl;
-            self.invalidate();
+    }
+}
+
+impl App {
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse.pos = (x, y);
+        if self.continue_drag(x, y) {
+            return;
         }
+        let area = self.area_at(x, y);
+        self.set_shortcuts_hover(area);
+        self.set_hover(HoverState::over(area));
         // Tooltip over an unknown key of settings.json.
         self.update_hover_tip(x, y, area == Area::Text);
-        if !self.mouse.tracking {
-            self.mouse.tracking = true;
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
-        }
+        self.track_mouse_leave();
     }
 
     pub fn on_mouse_leave(&mut self) {
         self.mouse.tracking = false;
         self.clear_hover_tip();
-        let m = &mut self.mouse;
-        let had = m.hover_tab.is_some()
-            || m.hover_close.is_some()
-            || m.hover_new_tab
-            || m.hover_preview_button
-            || m.hover_vscroll
-            || m.hover_hscroll
-            || m.hover_status.is_some()
-            || m.hover_compare.is_some()
-            || self.find.hover.is_some()
-            || self.preview.hover_link.is_some();
-        m.hover_tab = None;
-        m.hover_close = None;
-        m.hover_new_tab = false;
-        m.hover_preview_button = false;
-        m.hover_vscroll = false;
-        m.hover_hscroll = false;
-        m.hover_status = None;
-        m.hover_compare = None;
-        self.find.hover = None;
-        self.preview.hover_link = None;
-        let had_keys = self.keys.as_mut().and_then(|p| p.hover.take()).is_some();
-        if had || had_keys {
+        self.set_hover(HoverState::default());
+        if self.keys.as_mut().and_then(|p| p.hover.take()).is_some() {
             self.invalidate();
+        }
+    }
+
+    /// Continues the drag in progress, if any. Returns false when nothing is being dragged.
+    fn continue_drag(&mut self, x: f32, y: f32) -> bool {
+        if let Some((i, start_x, moved)) = self.mouse.drag_tab {
+            self.drag_tab(i, start_x, moved, x);
+        } else if self.mouse.dragging_divider {
+            self.drag_divider(x);
+        } else if self.mouse.dragging_compare_scroll {
+            self.compare_scroll_to_y(y);
+        } else if let Some(grab) = self.mouse.dragging_vscroll {
+            self.drag_vscroll_thumb(y - grab);
+        } else if let Some(grab) = self.mouse.dragging_hscroll {
+            self.drag_hscroll_thumb(x - grab);
+        } else if self.mouse.selecting {
+            self.drag_selection(x, y);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Moves the dragged tab once the pointer has gone past a small threshold.
+    fn drag_tab(&mut self, i: usize, start_x: f32, moved: bool, x: f32) {
+        if !moved && (x - start_x).abs() <= 6.0 {
+            return;
+        }
+        self.mouse.drag_tab = Some((i, start_x, true));
+        let to = logic::drop_index(&self.geom.tabs, i, x);
+        if to != i {
+            self.ws.docs.move_tab(i, to);
+            self.mouse.drag_tab = Some((to, x, true));
+            self.schedule_checkpoint();
+            self.invalidate();
+        }
+    }
+
+    /// Resizes the Markdown preview.
+    fn drag_divider(&mut self, x: f32) {
+        let width = self.client.0;
+        self.settings.markdown_preview_width = ((width - x) / width).clamp(0.15, 0.85);
+        self.preview.invalidate();
+        self.invalidate();
+    }
+
+    fn drag_vscroll_thumb(&mut self, thumb_top: f32) {
+        let track = self.geom.vscroll;
+        let total = self.max_scroll();
+        let thumb = Self::vthumb(track, 0.0, total, self.visible_lines() as f64);
+        let range = (track.h() - thumb.h()).max(1.0);
+        let fraction = ((thumb_top - track.t) / range).clamp(0.0, 1.0) as f64;
+        self.set_scroll((fraction * total).round());
+    }
+
+    fn drag_hscroll_thumb(&mut self, thumb_left: f32) {
+        let Some(track) = self.geom.hscroll else { return };
+        let content = self.view.max_width + TEXT_PAD * 2.0 + self.look.fonts.m.char_w * 4.0;
+        let thumb = Self::hthumb(track, 0.0, content, self.geom.text.w());
+        let range = (track.w() - thumb.w()).max(1.0);
+        let fraction = ((thumb_left - track.l) / range).clamp(0.0, 1.0);
+        self.set_scroll_x(fraction * (content - self.geom.text.w()).max(0.0));
+    }
+
+    /// Extends the selection; outside the text area, auto-scrolling takes over.
+    fn drag_selection(&mut self, x: f32, y: f32) {
+        self.extend_drag(x, y);
+        let text = self.geom.text;
+        let outside_rows = y < text.t || y > text.b;
+        let outside_columns = !self.wrap_on() && (x < text.l || x > text.r);
+        if outside_rows || outside_columns {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_AUTOSCROLL, 30, None);
+            }
+        }
+    }
+
+    fn set_shortcuts_hover(&mut self, area: Area) {
+        let hover = if let Area::Keys(hit) = area { Some(hit) } else { None };
+        if let Some(p) = self.keys.as_mut()
+            && p.hover != hover
+        {
+            p.hover = hover;
+            self.invalidate();
+        }
+    }
+
+    fn hover(&self) -> HoverState {
+        let m = &self.mouse;
+        HoverState {
+            tab: m.hover_tab,
+            tab_close: m.hover_close,
+            new_tab: m.hover_new_tab,
+            preview_button: m.hover_preview_button,
+            vscroll: m.hover_vscroll,
+            hscroll: m.hover_hscroll,
+            status: m.hover_status,
+            compare: m.hover_compare,
+            find: self.find.hover,
+            preview_link: self.preview.hover_link,
+        }
+    }
+
+    /// Stores the hover state, repainting when it changed.
+    fn set_hover(&mut self, h: HoverState) {
+        if self.hover() == h {
+            return;
+        }
+        let m = &mut self.mouse;
+        m.hover_tab = h.tab;
+        m.hover_close = h.tab_close;
+        m.hover_new_tab = h.new_tab;
+        m.hover_preview_button = h.preview_button;
+        m.hover_vscroll = h.vscroll;
+        m.hover_hscroll = h.hscroll;
+        m.hover_status = h.status;
+        m.hover_compare = h.compare;
+        self.find.hover = h.find;
+        self.preview.hover_link = h.preview_link;
+        self.invalidate();
+    }
+
+    /// Asks for WM_MOUSELEAVE, once per visit of the window.
+    fn track_mouse_leave(&mut self) {
+        if self.mouse.tracking {
+            return;
+        }
+        self.mouse.tracking = true;
+        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
         }
     }
 

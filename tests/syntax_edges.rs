@@ -142,4 +142,6 @@ fn markdown_lexer_edges() {
         ],
     );
     check(Lang::Batch, "echo %%a %~dp0", &[("%%a", Variable), ("%~dp0", Variable)]);
+    // A tilde fence stays open until a tilde fence closes it.
+    check(Lang::Markdown, "~~~ py\n# not a heading\n```\n~~~\n# Title", &[("# not a heading", Code), ("```", Code), ("# Title", Heading)]);
 }

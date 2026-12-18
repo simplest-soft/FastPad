@@ -8,6 +8,7 @@
 //! queue what clients ask for ([`Action`]) for the UI thread, which is woken with
 //! [`WM_APP_A11Y`].
 
+mod geom;
 pub mod text;
 // UIA constants keep their Windows names (matched in patterns).
 #[allow(non_upper_case_globals)]
@@ -135,90 +136,6 @@ pub struct TextGeom {
     /// Exact left edges of every character boundary of a one-line text (fields), used instead
     /// of the monospaced grid.
     pub xs: Option<Vec<f32>>,
-}
-
-impl TextGeom {
-    /// Rectangles (client DIPs) covering `[a, b)` on visible lines, clipped to the area.
-    pub fn rects(&self, rope: &Rope, a: usize, b: usize) -> Vec<RectF> {
-        let mut out = Vec::new();
-        for &(start, chars, top, rows) in &self.lines {
-            let end = start + chars;
-            let (s, e) = if a == b {
-                if a < start || a > end {
-                    continue;
-                }
-                (a, a)
-            } else {
-                if b <= start || a > end {
-                    continue;
-                }
-                (a.max(start), b.min(end))
-            };
-            if let Some(xs) = &self.xs {
-                let x = |c: usize| xs[c.min(xs.len().saturating_sub(1))];
-                let (l, r) = (x(s - start), x(e - start));
-                let r = if r - l < 1.0 { l + 1.0 } else { r };
-                let rect = RectF::new(l.max(self.area.l), top.max(self.area.t), r.min(self.area.r), (top + self.line_h).min(self.area.b));
-                if rect.r > rect.l && rect.b > rect.t {
-                    out.push(rect);
-                }
-                continue;
-            }
-            let cols = self.cols(rope, start, chars);
-            let (c0, c1) = (cols[s - start], cols[e - start]);
-            let cut = self.wrap_cols.unwrap_or(usize::MAX).max(1);
-            let last_row = rows.max(1) as usize - 1;
-            let r0 = (c0 / cut).min(last_row);
-            let r1 = (c1.saturating_sub(usize::from(c1 > c0)) / cut).min(last_row).max(r0);
-            for row in r0..=r1 {
-                let from = if row == r0 { c0.saturating_sub(row * cut) } else { 0 };
-                let to = if row == r1 { c1.saturating_sub(row * cut) } else { cut };
-                let l = self.x0 + from as f32 * self.char_w;
-                let w = (to.saturating_sub(from) as f32 * self.char_w).max(1.0);
-                let t = top + row as f32 * self.line_h;
-                let r = RectF::new(l.max(self.area.l), t.max(self.area.t), (l + w).min(self.area.r), (t + self.line_h).min(self.area.b));
-                if r.r > r.l && r.b > r.t {
-                    out.push(r);
-                }
-            }
-        }
-        out
-    }
-
-    /// Display column of each character boundary of a line (tabs expanded).
-    fn cols(&self, rope: &Rope, start: usize, chars: usize) -> Vec<usize> {
-        let mut v = Vec::with_capacity(chars + 1);
-        let mut c = 0;
-        v.push(0);
-        for ch in rope.slice(start..(start + chars).min(rope.len_chars())).chars() {
-            let tw = self.tab_width.max(1);
-            c += match ch {
-                '\t' if self.fixed_tabs => tw,
-                '\t' => tw - c % tw,
-                _ => 1,
-            };
-            v.push(c);
-        }
-        while v.len() < chars + 1 {
-            v.push(c);
-        }
-        v
-    }
-
-    /// The character nearest to a client point, if it is on a visible line.
-    pub fn pos_at(&self, rope: &Rope, x: f32, y: f32) -> Option<usize> {
-        let &(start, chars, top, _) = self.lines.iter().find(|&&(_, _, top, rows)| y >= top && y < top + rows.max(1) as f32 * self.line_h)?;
-        if let Some(xs) = &self.xs {
-            let i = xs.iter().position(|&b| b >= x).unwrap_or(xs.len().saturating_sub(1));
-            // The nearer boundary.
-            let i = if i > 0 && x - xs[i - 1] < xs[i] - x { i - 1 } else { i };
-            return Some(start + i.min(chars));
-        }
-        let row = ((y - top) / self.line_h) as usize;
-        let target = row * self.wrap_cols.unwrap_or(0) + ((x - self.x0) / self.char_w).round().max(0.0) as usize;
-        let cols = self.cols(rope, start, chars);
-        Some(start + cols.iter().position(|&c| c >= target).unwrap_or(chars))
-    }
 }
 
 /// Text exposed with the text pattern.

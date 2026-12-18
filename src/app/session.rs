@@ -18,51 +18,21 @@ impl App {
         self.ws.next_doc_id = self.ws.next_doc_id.max(data.next_doc_id).max(1);
         let all_ids = data.tabs.iter().chain(data.closed.iter()).map(|t| t.doc_id).chain(orphans.iter().copied()).max().unwrap_or(0);
         self.ws.next_doc_id = self.ws.next_doc_id.max(all_ids + 1);
-        let mut restore = match self.settings.restore_session {
-            RestoreMode::Always => true,
-            RestoreMode::Never => false,
-            RestoreMode::Ask => {
-                if data.tabs.is_empty() {
-                    false
-                } else {
-                    platform::message_box(self.hwnd, &format!("Restore the previous session ({} tabs)?", data.tabs.len()), "Lightpad", Buttons::YesNo, Icon::Question)
-                        == Answer::Yes
-                }
-            }
-        };
         // After a crash, unsaved work is always restored.
-        if crashed && data.tabs.iter().any(|t| t.dirty) {
-            restore = true;
-        }
+        let restore = self.wants_session_restored(data.tabs.len()) || (crashed && data.tabs.iter().any(|t| t.dirty));
         for m in data.closed.iter().cloned() {
-            let evicted = self.ws.closed.push(ClosedTab { meta: m, content: None });
-            self.drop_closed(evicted);
+            self.push_closed(m);
         }
         if restore {
             for m in data.tabs.iter().cloned() {
-                let mut d = Document::from_meta_lazy(m, self.settings.default_encoding, self.settings.default_line_ending);
-                self.configure(&mut d);
-                self.ws.docs.push(d);
+                self.push_lazy_doc(m);
             }
         } else {
-            // Declined sessions go to the closed-tab history.
-            for m in data.tabs.iter().cloned() {
-                if m.path.is_some() || m.has_recovery {
-                    let evicted = self.ws.closed.push(ClosedTab { meta: m, content: None });
-                    self.drop_closed(evicted);
-                } else {
-                    self.persist.send(PersistMsg::Remove { doc: m.doc_id });
-                }
-            }
+            self.decline_session(&data.tabs);
         }
         // Orphan snapshots (no session entry) are recovered as untitled tabs.
         for doc in orphans {
-            let meta = TabMeta { doc_id: doc, untitled: 0, dirty: true, has_recovery: true, ..Default::default() };
-            let mut d = Document::from_meta_lazy(meta, self.settings.default_encoding, self.settings.default_line_ending);
-            let used: Vec<u32> = self.ws.docs.iter().filter(|d| d.path.is_none()).map(|d| d.untitled).collect();
-            d.untitled = logic::next_untitled(&used);
-            self.configure(&mut d);
-            self.ws.docs.push(d);
+            self.recover_orphan(doc);
         }
         if !self.ws.docs.is_empty() {
             let a = if restore { data.active.min(self.ws.docs.len() - 1) } else { self.ws.docs.len() - 1 };
@@ -70,10 +40,68 @@ impl App {
             self.ensure_loaded(a);
             self.ensure_highlighter(a);
         }
-        let opened = self.open_paths(files);
-        if self.ws.docs.is_empty() || (opened == 0 && !restore && self.settings.startup_new_tab && files.is_empty() && self.ws.docs.is_empty()) {
+        self.open_paths(files);
+        if self.ws.docs.is_empty() {
             self.new_tab();
         }
+        self.report_restore(rebuilt, crashed);
+        self.persist.restored = true;
+        self.on_tab_changed();
+    }
+
+    /// The restore setting; Ask asks when the session has tabs.
+    fn wants_session_restored(&self, tabs: usize) -> bool {
+        match self.settings.restore_session {
+            RestoreMode::Always => true,
+            RestoreMode::Never => false,
+            RestoreMode::Ask if tabs == 0 => false,
+            RestoreMode::Ask => {
+                let question = format!("Restore the previous session ({tabs} tabs)?");
+                platform::message_box(self.hwnd, &question, "Lightpad", Buttons::YesNo, Icon::Question) == Answer::Yes
+            }
+        }
+    }
+
+    fn push_closed(&mut self, meta: TabMeta) {
+        let evicted = self.ws.closed.push(ClosedTab { meta, content: None });
+        self.drop_closed(evicted);
+    }
+
+    /// Adds a tab whose content is loaded when first shown.
+    fn push_lazy_doc(&mut self, meta: TabMeta) {
+        let d = self.lazy_doc(meta);
+        self.ws.docs.push(d);
+    }
+
+    fn lazy_doc(&self, meta: TabMeta) -> Document {
+        let mut d = Document::from_meta_lazy(meta, self.settings.default_encoding, self.settings.default_line_ending);
+        self.configure(&mut d);
+        d
+    }
+
+    /// Declined sessions go to the closed-tab history (untitled tabs with nothing to recover
+    /// are dropped).
+    fn decline_session(&mut self, tabs: &[TabMeta]) {
+        for m in tabs.iter().cloned() {
+            if m.path.is_some() || m.has_recovery {
+                self.push_closed(m);
+            } else {
+                self.persist.send(PersistMsg::Remove { doc: m.doc_id });
+            }
+        }
+    }
+
+    /// A recovery snapshot without a session entry, as the next untitled tab.
+    fn recover_orphan(&mut self, doc: u64) {
+        let meta = TabMeta { doc_id: doc, untitled: 0, dirty: true, has_recovery: true, ..Default::default() };
+        let mut d = Document::from_meta_lazy(meta, self.settings.default_encoding, self.settings.default_line_ending);
+        let used: Vec<u32> = self.ws.docs.iter().filter(|d| d.path.is_none()).map(|d| d.untitled).collect();
+        d.untitled = logic::next_untitled(&used);
+        self.configure(&mut d);
+        self.ws.docs.push(d);
+    }
+
+    fn report_restore(&mut self, rebuilt: bool, crashed: bool) {
         if rebuilt {
             self.set_status("The session database could not be used (damaged, or written by another version) and has been rebuilt; the old file was kept next to it.");
         } else if crashed {

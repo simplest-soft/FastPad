@@ -51,18 +51,21 @@ impl App {
             TrimTrailing => self.edit_op(|e| e.trim_trailing_whitespace()),
             TabsToSpaces => self.edit_op(|e| e.tabs_to_spaces()),
             SpacesToTabs => self.edit_op(|e| e.spaces_to_tabs()),
-            InsertDateTime => {
-                if self.compare.is_some() {
-                    self.compare_refresh();
-                    return;
-                }
-                let t = logic::datetime_text(platform::local_time());
-                self.edit_op(move |e| e.insert(&t));
-            }
+            InsertDateTime => self.insert_date_time(),
             FormatDocument => self.start_format(work::FormatKind::Format),
             Minify => self.start_format(work::FormatKind::Minify),
             Reindent => self.start_format(work::FormatKind::Reindent),
             _ => {}
         }
+    }
+
+    /// F5 inserts the date and time; in the compare view it refreshes the comparison.
+    fn insert_date_time(&mut self) {
+        if self.compare.is_some() {
+            self.compare_refresh();
+            return;
+        }
+        let t = logic::datetime_text(platform::local_time());
+        self.edit_op(move |e| e.insert(&t));
     }
 }

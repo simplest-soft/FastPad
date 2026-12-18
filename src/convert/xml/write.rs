@@ -38,81 +38,98 @@ fn scalar_text(v: &Value) -> Option<String> {
 }
 
 pub fn write(v: &Value, indent: &str, notes: &mut Vec<String>) -> String {
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let mut w = Writer { out: String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"), indent, notes };
     match v {
         Value::Obj(o) if o.len() == 1 && !matches!(o[0].1, Value::Arr(_)) && !o[0].0.starts_with('@') && o[0].0 != "#text" => {
-            elem(&o[0].0, &o[0].1, indent, 0, &mut out, notes);
+            w.elem(&o[0].0, &o[0].1, 0);
         }
         Value::Arr(a) => {
-            out.push_str("<root>\n");
+            w.out.push_str("<root>\n");
             for x in a {
-                elem("item", x, indent, 1, &mut out, notes);
+                w.elem("item", x, 1);
             }
-            out.push_str("</root>\n");
+            w.out.push_str("</root>\n");
         }
-        _ => elem("root", v, indent, 0, &mut out, notes),
+        _ => w.elem("root", v, 0),
     }
-    out
+    w.out
 }
 
-fn elem(name: &str, v: &Value, indent: &str, depth: usize, out: &mut String, notes: &mut Vec<String>) {
-    let pad = indent.repeat(depth);
-    let tag = fix_name(name, notes);
-    match v {
-        Value::Arr(a) => {
-            if a.is_empty() {
-                notes.push(format!("the empty list \"{name}\" has no XML form and was left out"));
-            }
-            for x in a {
-                if let Value::Arr(inner) = x {
-                    // Nested lists: wrap each in an element of the same name.
-                    out.push_str(&format!("{pad}<{tag}>\n"));
-                    for y in inner {
-                        elem("item", y, indent, depth + 1, out, notes);
-                    }
-                    out.push_str(&format!("{pad}</{tag}>\n"));
-                } else {
-                    elem(name, x, indent, depth, out, notes);
-                }
+/// XML being written; `notes` collects what could not be written as is.
+struct Writer<'a> {
+    out: String,
+    indent: &'a str,
+    notes: &'a mut Vec<String>,
+}
+
+impl Writer<'_> {
+    fn elem(&mut self, name: &str, v: &Value, depth: usize) {
+        let pad = self.indent.repeat(depth);
+        let tag = fix_name(name, self.notes);
+        match v {
+            Value::Arr(a) => self.list(name, &tag, a, depth),
+            Value::Obj(o) => self.object(&tag, o, depth),
+            Value::Null => self.out.push_str(&format!("{pad}<{tag}/>\n")),
+            _ => {
+                let t = scalar_text(v).unwrap();
+                self.out.push_str(&format!("{pad}<{tag}>{}</{tag}>\n", escape(&t, false)));
             }
         }
-        Value::Obj(o) => {
-            out.push_str(&format!("{pad}<{tag}"));
-            let mut kids: Vec<&(String, Value)> = Vec::new();
-            let mut text: Option<String> = None;
-            for kv in o {
-                if let Some(an) = kv.0.strip_prefix('@')
-                    && let Some(t) = scalar_text(&kv.1)
-                {
-                    out.push_str(&format!(" {}=\"{}\"", fix_name(an, notes), escape(&t, true)));
-                } else if kv.0 == "#text"
-                    && let Some(t) = scalar_text(&kv.1)
-                {
-                    text = Some(t);
-                } else {
-                    kids.push(kv);
-                }
-            }
-            if kids.is_empty() {
-                match text {
-                    Some(t) => out.push_str(&format!(">{}</{tag}>\n", escape(&t, false))),
-                    None => out.push_str("/>\n"),
-                }
-                return;
-            }
-            out.push_str(">\n");
-            if let Some(t) = text {
-                out.push_str(&format!("{pad}{indent}{}\n", escape(&t, false)));
-            }
-            for (k, x) in kids {
-                elem(k, x, indent, depth + 1, out, notes);
-            }
-            out.push_str(&format!("{pad}</{tag}>\n"));
+    }
+
+    /// A list is repeated elements; nested lists wrap each in an element of the same name.
+    fn list(&mut self, name: &str, tag: &str, a: &[Value], depth: usize) {
+        if a.is_empty() {
+            self.notes.push(format!("the empty list \"{name}\" has no XML form and was left out"));
         }
-        Value::Null => out.push_str(&format!("{pad}<{tag}/>\n")),
-        _ => {
-            let t = scalar_text(v).unwrap();
-            out.push_str(&format!("{pad}<{tag}>{}</{tag}>\n", escape(&t, false)));
+        let pad = self.indent.repeat(depth);
+        for x in a {
+            if let Value::Arr(inner) = x {
+                self.out.push_str(&format!("{pad}<{tag}>\n"));
+                for y in inner {
+                    self.elem("item", y, depth + 1);
+                }
+                self.out.push_str(&format!("{pad}</{tag}>\n"));
+            } else {
+                self.elem(name, x, depth);
+            }
         }
+    }
+
+    /// An object: `@name` keys are attributes, `#text` is the text, the rest child elements.
+    fn object(&mut self, tag: &str, o: &[(String, Value)], depth: usize) {
+        let pad = self.indent.repeat(depth);
+        self.out.push_str(&format!("{pad}<{tag}"));
+        let mut kids: Vec<&(String, Value)> = Vec::new();
+        let mut text: Option<String> = None;
+        for kv in o {
+            if let Some(an) = kv.0.strip_prefix('@')
+                && let Some(t) = scalar_text(&kv.1)
+            {
+                let attr = format!(" {}=\"{}\"", fix_name(an, self.notes), escape(&t, true));
+                self.out.push_str(&attr);
+            } else if kv.0 == "#text"
+                && let Some(t) = scalar_text(&kv.1)
+            {
+                text = Some(t);
+            } else {
+                kids.push(kv);
+            }
+        }
+        if kids.is_empty() {
+            match text {
+                Some(t) => self.out.push_str(&format!(">{}</{tag}>\n", escape(&t, false))),
+                None => self.out.push_str("/>\n"),
+            }
+            return;
+        }
+        self.out.push_str(">\n");
+        if let Some(t) = text {
+            self.out.push_str(&format!("{pad}{}{}\n", self.indent, escape(&t, false)));
+        }
+        for (k, x) in kids {
+            self.elem(k, x, depth + 1);
+        }
+        self.out.push_str(&format!("{pad}</{tag}>\n"));
     }
 }

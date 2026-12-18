@@ -21,12 +21,7 @@ pub(super) fn lex_json(lx: &mut Lx) -> u8 {
         match c {
             b'"' => {
                 let (e, _) = lx.string_end(s + 1, b'"', true, false);
-                let mut j = e;
-                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-                    j += 1;
-                }
-                let tok = if j < b.len() && b[j] == b':' { Tok::Attribute } else { Tok::String };
-                lx.push(s, e, tok);
+                lx.push(s, e, if is_key(&b[e..]) { Tok::Attribute } else { Tok::String });
                 lx.i = e;
             }
             b'-' | b'0'..=b'9' => {
@@ -50,4 +45,9 @@ pub(super) fn lex_json(lx: &mut Lx) -> u8 {
         }
     }
     0
+}
+
+/// A string followed (after blanks) by `:` is an object key.
+fn is_key(after: &[u8]) -> bool {
+    after.iter().find(|&&c| c != b' ' && c != b'\t') == Some(&b':')
 }

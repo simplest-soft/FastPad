@@ -8,6 +8,7 @@ mod editor_draw;
 mod editor_rows;
 mod layout;
 mod scrollbars;
+mod status;
 mod tabs;
 
 use super::{App, Focus};
@@ -70,23 +71,51 @@ impl App {
         if self.ws.docs.is_empty() {
             return;
         }
-        let a = self.ws.docs.active();
-        self.ensure_loaded(a);
-        self.layout_geom();
-        self.fix_focus();
-        self.refresh_matches();
-        let (w, h) = self.client;
-        let pw = (w * self.scale).ceil() as u32;
-        let ph = (h * self.scale).ceil() as u32;
-        if self.surface.begin(&mut self.dw, self.hwnd, pw, ph, self.scale).is_err() {
+        self.prepare_frame();
+        if !self.begin_frame() {
             return;
         }
-        self.caret_rects.clear();
-        self.uia.begin_frame();
         self.paint_tabs();
         if self.find.bar_height() > 0.0 {
             self.paint_find_bar();
         }
+        self.paint_content();
+        if let Some(s) = self.geom.status {
+            self.paint_status(s);
+        }
+        self.paint_chrome_focus_ring();
+        if self.hover_tip.is_some() {
+            self.paint_hover_tip();
+        }
+        self.paint_d2d_carets();
+        let _ = self.surface.end();
+        self.frame_dirty = false;
+        self.update_a11y();
+    }
+
+    /// Loads the active document, lays out the window and brings focus and matches up to date.
+    fn prepare_frame(&mut self) {
+        let active = self.ws.docs.active();
+        self.ensure_loaded(active);
+        self.layout_geom();
+        self.fix_focus();
+        self.refresh_matches();
+    }
+
+    /// Starts drawing at the window's size in device pixels. False when the surface failed.
+    fn begin_frame(&mut self) -> bool {
+        let (w, h) = self.client;
+        let (pw, ph) = ((w * self.scale).ceil() as u32, (h * self.scale).ceil() as u32);
+        if self.surface.begin(&mut self.dw, self.hwnd, pw, ph, self.scale).is_err() {
+            return false;
+        }
+        self.caret_rects.clear();
+        self.uia.begin_frame();
+        true
+    }
+
+    /// The shortcuts editor, the compare view, or the editor with the preview.
+    fn paint_content(&mut self) {
         if self.keys.is_some() {
             self.row_memo = None;
             self.paint_keys();
@@ -96,18 +125,23 @@ impl App {
         } else {
             self.paint_editor();
             if let Some(d) = self.geom.divider {
-                let c = if self.mouse.dragging_divider { self.look.pal.accent } else { self.look.pal.border };
-                self.surface.fill(d, self.look.pal.chrome_bg);
-                self.surface.fill(RectF::new(d.l + 2.0, d.t, d.l + 3.0, d.b), c);
+                self.paint_divider(d);
             }
             if let Some(p) = self.geom.preview {
                 self.paint_preview(p);
             }
         }
-        if let Some(s) = self.geom.status {
-            self.paint_status(s);
-        }
-        // Focus ring of a tab, status item, compare button or compare side.
+    }
+
+    /// The divider between editor and preview, in the accent colour while dragged.
+    fn paint_divider(&mut self, d: RectF) {
+        let line = if self.mouse.dragging_divider { self.look.pal.accent } else { self.look.pal.border };
+        self.surface.fill(d, self.look.pal.chrome_bg);
+        self.surface.fill(RectF::new(d.l + 2.0, d.t, d.l + 3.0, d.b), line);
+    }
+
+    /// Focus ring of a tab, status item, compare button or compare side.
+    fn paint_chrome_focus_ring(&mut self) {
         let chrome = matches!(self.focus, Focus::TabStrip(_) | Focus::Status(_) | Focus::CompareRight | Focus::CompareButton(_))
             || (self.focus == Focus::Editor && self.compare.is_some() && self.keys.is_none());
         if chrome
@@ -116,19 +150,17 @@ impl App {
         {
             outline(&mut self.surface, r, 2.0, self.look.pal.accent);
         }
-        if self.hover_tip.is_some() {
-            self.paint_hover_tip();
+    }
+
+    /// Direct2D frames include the carets (GDI draws them as an overlay when presenting).
+    fn paint_d2d_carets(&mut self) {
+        if !self.surface.is_d2d() || !self.caret.on {
+            return;
         }
-        // Direct2D frames include the carets (GDI draws them as an overlay when presenting).
-        if self.surface.is_d2d() && self.caret.on {
-            let rects = self.caret_rects.clone();
-            for r in rects {
-                self.surface.fill(r, self.look.pal.caret);
-            }
+        for i in 0..self.caret_rects.len() {
+            let r = self.caret_rects[i];
+            self.surface.fill(r, self.look.pal.caret);
         }
-        let _ = self.surface.end();
-        self.frame_dirty = false;
-        self.update_a11y();
     }
 
     /// A cached layout for UI text (tab titles, status items, line numbers).

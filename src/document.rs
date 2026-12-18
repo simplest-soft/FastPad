@@ -216,38 +216,40 @@ impl Document {
     pub fn finish_restore(&mut self, recovered: Option<Rope>) -> Result<(), String> {
         let Some(meta) = self.pending.take() else { return Ok(()) };
         self.loaded = true;
-        let mut result = Ok(());
-        match recovered {
+        let result = match recovered {
             Some(rope) => {
                 self.editor.reset(rope);
                 self.mark_saved();
                 // A recovered file-backed document stays modified until saved.
                 self.recovered = self.path.is_some() && meta.dirty;
                 self.has_recovery = true;
+                Ok(())
             }
-            None => {
-                if let Some(path) = self.path.clone() {
-                    let stamp = meta.stamp;
-                    match self.load_from(&path, meta.encoding) {
-                        Ok(()) => {
-                            if meta.dirty {
-                                result = Err(format!("The unsaved changes of {} could not be recovered.", path.display()));
-                            }
-                            // Keep the old stamp so a change made while closed is noticed.
-                            if stamp.is_some() && stamp != self.stamp {
-                                self.disk_notified = DiskState::Same;
-                            }
-                        }
-                        Err(e) => {
-                            result = Err(format!("Cannot open {}: {e}", path.display()));
-                            self.stamp = None;
-                        }
-                    }
-                } else if meta.dirty {
-                    result = Err(format!("The content of Untitled {} could not be recovered.", meta.untitled.max(1)));
-                }
-            }
+            None => self.restore_from_file(&meta),
+        };
+        self.restore_view_state(&meta);
+        result
+    }
+
+    /// Loads a restored tab from its file; unsaved changes that were not recovered are
+    /// reported.
+    fn restore_from_file(&mut self, meta: &TabMeta) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return if meta.dirty { Err(format!("The content of Untitled {} could not be recovered.", meta.untitled.max(1))) } else { Ok(()) };
+        };
+        if let Err(e) = self.load_from(&path, meta.encoding) {
+            self.stamp = None;
+            return Err(format!("Cannot open {}: {e}", path.display()));
         }
+        // Keep the old stamp so a change made while closed is noticed.
+        if meta.stamp.is_some() && meta.stamp != self.stamp {
+            self.disk_notified = DiskState::Same;
+        }
+        if meta.dirty { Err(format!("The unsaved changes of {} could not be recovered.", path.display())) } else { Ok(()) }
+    }
+
+    /// The encoding, line ending and selections the tab had, and a fresh journal.
+    fn restore_view_state(&mut self, meta: &TabMeta) {
         if let Some(enc) = meta.encoding {
             self.encoding = enc;
         }
@@ -261,7 +263,6 @@ impl Document {
         }
         self.editor.clear_journal();
         self.checkpoint_version = self.editor.version;
-        result
     }
 }
 

@@ -85,57 +85,21 @@ impl App {
 
     /// Typing, caret movement and scrolling latencies (input handling plus a full frame).
     fn run_interaction_bench(&mut self) {
-        // A document with some content to scroll through.
-        let i = self.new_tab();
-        let mut body = String::new();
-        for n in 0..5000 {
-            body.push_str(&format!("fn line_{n}(x: u32) -> u32 {{ x * {n} + 1 }} // a comment with some words\r\n"));
-        }
-        self.ws.docs.get_mut(i).unwrap().editor.insert(&body);
-        self.ws.docs.get_mut(i).unwrap().language = Some("rust".into());
-        self.ensure_highlighter(i);
-        self.ws.docs.get_mut(i).unwrap().editor.set_caret(0);
-        self.after_edit();
-        self.render();
-        let text = "let value = compute(alpha, beta) + 42; ";
-        let mut keys = Vec::new();
-        for k in 0..400 {
-            let c = text.as_bytes()[k % text.len()] as u16;
-            keys.push(self.timed(|a| a.on_char(c)));
-        }
-        let mut moves = Vec::new();
-        for k in 0..200 {
-            let vk = if k % 2 == 0 { 0x28 } else { 0x27 }; // Down, Right
-            moves.push(self.timed(|a| {
-                a.on_key_down(vk, false, false, false);
-            }));
-        }
-        let mut scrolls = Vec::new();
-        for _ in 0..100 {
-            scrolls.push(self.timed(|a| a.scroll_by_lines(3.0)));
-        }
+        self.open_bench_document();
+        let mut keys = self.time_typing();
+        let mut moves = self.time_caret_moves();
+        let mut scrolls: Vec<f64> = (0..100).map(|_| self.timed(|a| a.scroll_by_lines(3.0))).collect();
         // Recovery: the document's first checkpoint is a full snapshot; later ones append the
         // edits to the journal (the regular case, measured after typing a few more keys).
-        let checkpoint = |a: &mut App| -> (f64, f64) {
-            a.persist.last_checkpoint_us = 0;
-            let t = Instant::now();
-            a.checkpoint_all();
-            let ui_ms = t.elapsed().as_secs_f64() * 1000.0;
-            a.persist.flush();
-            let flush_ms = t.elapsed().as_secs_f64() * 1000.0;
-            a.handle_persist_events();
-            (if a.persist.last_checkpoint_us > 0 { a.persist.last_checkpoint_us as f64 / 1000.0 } else { flush_ms }, ui_ms)
-        };
-        let (snapshot_ms, _) = checkpoint(self);
+        let (snapshot_ms, _) = self.timed_checkpoint();
         for c in "abc".encode_utf16() {
             self.on_char(c);
         }
-        let (checkpoint_ms, checkpoint_ui_ms) = checkpoint(self);
+        let (checkpoint_ms, checkpoint_ui_ms) = self.timed_checkpoint();
         self.render();
-        let n = keys.len();
         let max = keys.iter().cloned().fold(0.0, f64::max);
         self.bench.result = Some(InteractionResult {
-            keystrokes: n,
+            keystrokes: keys.len(),
             keystroke_p50_ms: percentile(&mut keys, 0.5),
             keystroke_p95_ms: percentile(&mut keys, 0.95),
             keystroke_max_ms: max,
@@ -156,6 +120,57 @@ impl App {
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_BENCH, SETTLE_MS, None);
         }
+    }
+
+    /// A highlighted Rust document with some content to scroll through, caret at the start.
+    fn open_bench_document(&mut self) {
+        let i = self.new_tab();
+        let mut body = String::new();
+        for n in 0..5000 {
+            body.push_str(&format!("fn line_{n}(x: u32) -> u32 {{ x * {n} + 1 }} // a comment with some words\r\n"));
+        }
+        let d = self.ws.docs.get_mut(i).unwrap();
+        d.editor.insert(&body);
+        d.language = Some("rust".into());
+        self.ensure_highlighter(i);
+        self.ws.docs.get_mut(i).unwrap().editor.set_caret(0);
+        self.after_edit();
+        self.render();
+    }
+
+    fn time_typing(&mut self) -> Vec<f64> {
+        let text = "let value = compute(alpha, beta) + 42; ";
+        (0..400)
+            .map(|k| {
+                let c = text.as_bytes()[k % text.len()] as u16;
+                self.timed(|a| a.on_char(c))
+            })
+            .collect()
+    }
+
+    /// Alternating Down and Right.
+    fn time_caret_moves(&mut self) -> Vec<f64> {
+        (0..200)
+            .map(|k| {
+                let vk = if k % 2 == 0 { 0x28 } else { 0x27 };
+                self.timed(|a| {
+                    a.on_key_down(vk, false, false, false);
+                })
+            })
+            .collect()
+    }
+
+    /// (time until written, time on the UI thread) of one checkpoint of every document.
+    fn timed_checkpoint(&mut self) -> (f64, f64) {
+        self.persist.last_checkpoint_us = 0;
+        let t = Instant::now();
+        self.checkpoint_all();
+        let ui_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.persist.flush();
+        let flush_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.handle_persist_events();
+        let written_ms = if self.persist.last_checkpoint_us > 0 { self.persist.last_checkpoint_us as f64 / 1000.0 } else { flush_ms };
+        (written_ms, ui_ms)
     }
 
     fn start_idle_window(&mut self) {

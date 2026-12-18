@@ -1,6 +1,6 @@
 //! Line helpers: line starts and ends, columns, line endings, and mapping positions over edits.
 
-use super::Editor;
+use super::{After, Editor, Selection};
 
 use ropey::Rope;
 use std::ops::Range;
@@ -92,4 +92,41 @@ pub fn map_pos(pos: usize, edits: &[(Range<usize>, String)]) -> usize {
         delta += n - r.len() as isize;
     }
     (pos as isize + delta) as usize
+}
+
+/// Edits clamped to the text, sorted, without overlaps (the first one is kept) and without
+/// empty ones.
+pub(super) fn normalize_edits(mut edits: Vec<(Range<usize>, String)>, max: usize) -> Vec<(Range<usize>, String)> {
+    for e in edits.iter_mut() {
+        e.0.end = e.0.end.min(max);
+        e.0.start = e.0.start.min(e.0.end);
+    }
+    edits.sort_by_key(|e| (e.0.start, e.0.end));
+    let mut clean: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
+    for e in edits {
+        if clean.last().is_some_and(|last| e.0.start < last.0.end) {
+            continue;
+        }
+        clean.push(e);
+    }
+    clean.retain(|e| !(e.0.is_empty() && e.1.is_empty()));
+    clean
+}
+
+/// The selections after sorted edits, in post-edit coordinates.
+pub(super) fn selections_after(after: After, edits: &[(Range<usize>, String)], before: &[Selection]) -> Vec<Selection> {
+    let mut delta: isize = 0;
+    let mut inserted = Vec::with_capacity(edits.len());
+    for (r, text) in edits {
+        let n = text.chars().count();
+        let start = (r.start as isize + delta) as usize;
+        inserted.push(start..start + n);
+        delta += n as isize - r.len() as isize;
+    }
+    match after {
+        After::CaretAtEnd => inserted.iter().map(|r| Selection::caret(r.end)).collect(),
+        After::SelectInserted => inserted.iter().map(|r| Selection::new(r.start, r.end)).collect(),
+        After::Map => before.iter().map(|s| Selection::new(map_pos(s.anchor, edits), map_pos(s.head, edits))).collect(),
+        After::Explicit(v) => v,
+    }
 }

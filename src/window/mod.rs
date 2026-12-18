@@ -113,27 +113,9 @@ pub fn run() -> i32 {
     if !args.errors.is_empty() {
         platform::error_box(HWND::default(), &args.errors.join("\n"));
     }
-    // Single instance.
-    let key = logic::instance_key(&data_dir);
-    let mutex_name = wide(&format!("{MUTEX_NAME}.{key:016x}"));
-    let _mutex = if args.new_instance {
-        None
-    } else {
-        let m = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) };
-        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        if existed {
-            if forward_to_running(&args.files, key) {
-                return 0;
-            }
-            // The other instance is starting or hung: wait briefly for it, then run alone.
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if forward_to_running(&args.files, key) {
-                    return 0;
-                }
-            }
-        }
-        m.ok()
+    let _mutex = match single_instance(&args, &data_dir) {
+        Some(mutex) => mutex,
+        None => return 0,
     };
     let result = create_and_run(args, data_dir.clone(), process_init_ms);
     if temp_data {
@@ -146,6 +128,32 @@ pub fn run() -> i32 {
             1
         }
     }
+}
+
+/// Takes the single-instance mutex (unless a new instance was asked for). None when the files
+/// were handed to an instance that is already running.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn single_instance(args: &Args, data_dir: &Path) -> Option<Option<HANDLE>> {
+    if args.new_instance {
+        return Some(None);
+    }
+    let key = logic::instance_key(data_dir);
+    let mutex_name = wide(&format!("{MUTEX_NAME}.{key:016x}"));
+    let m = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) };
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if existed {
+        if forward_to_running(&args.files, key) {
+            return None;
+        }
+        // The other instance is starting or hung: wait briefly for it, then run alone.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if forward_to_running(&args.files, key) {
+                return None;
+            }
+        }
+    }
+    Some(m.ok())
 }
 
 pub fn register_class() -> windows::core::Result<()> {
@@ -182,10 +190,7 @@ pub fn create_window(data_dir: PathBuf, visible: bool) -> windows::core::Result<
     register_class()?;
     let loaded = Settings::load(&data_dir.join("settings.json"));
     let placement = app::load_window_file(&data_dir);
-    let (x, y, w, h) = match &placement {
-        Some(p) if p.w > 200 && p.h > 150 && on_screen(p.x, p.y, p.w, p.h) => (p.x, p.y, p.w, p.h),
-        _ => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
-    };
+    let (x, y, w, h) = initial_rect(placement.as_ref());
     let hwnd = unsafe {
         CreateWindowExW(WS_EX_ACCEPTFILES, CLASS_NAME, w!("Lightpad"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, None, None, Some(GetModuleHandleW(None)?.into()), None)?
     };
@@ -199,6 +204,27 @@ pub fn create_window(data_dir: PathBuf, visible: bool) -> windows::core::Result<
     a.refresh_system_settings();
     crate::a11y::lock(&a.uia.shared).hwnd = hwnd.0 as isize;
     UIA.with(|u| *u.borrow_mut() = Some(a.uia.shared.clone()));
+    set_up_window(hwnd, &mut a, scale);
+    APP.with(|cell| *cell.borrow_mut() = Some(a));
+    if visible {
+        let maximized = placement.as_ref().is_some_and(|p| p.maximized);
+        unsafe {
+            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        }
+    }
+    Ok(hwnd)
+}
+
+/// The saved window rectangle when it is big enough and on a screen, otherwise the default.
+fn initial_rect(placement: Option<&session::WindowPlacement>) -> (i32, i32, i32, i32) {
+    match placement {
+        Some(p) if p.w > 200 && p.h > 150 && on_screen(p.x, p.y, p.w, p.h) => (p.x, p.y, p.w, p.h),
+        _ => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
+    }
+}
+
+/// Menu, dark title bar, client size, dropped files and corner style of a new window.
+fn set_up_window(hwnd: HWND, a: &mut App, scale: f32) {
     a.rebuild_menu();
     let dark = a.look.dark;
     platform::set_dark_title_bar(hwnd, dark);
@@ -212,14 +238,6 @@ pub fn create_window(data_dir: PathBuf, visible: bool) -> windows::core::Result<
         let pref = DWMWCP_DEFAULT;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
     }
-    APP.with(|cell| *cell.borrow_mut() = Some(a));
-    if visible {
-        let maximized = placement.as_ref().is_some_and(|p| p.maximized);
-        unsafe {
-            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
-        }
-    }
-    Ok(hwnd)
 }
 
 fn on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {

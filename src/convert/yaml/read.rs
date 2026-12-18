@@ -262,7 +262,26 @@ impl P {
     }
 
     fn block_scalar(&mut self, header: &str, ind: usize, n: usize) -> Result<String, String> {
-        let literal = header.starts_with('|');
+        let (chomp, explicit) = self.block_header(header, n)?;
+        let mut raw = self.block_lines(ind, explicit.map(|e| ind + e));
+        // Trailing blank lines belong to chomping.
+        let mut trailing = 0;
+        while raw.last().is_some_and(|l| l.is_empty()) {
+            raw.pop();
+            trailing += 1;
+        }
+        let mut s = if header.starts_with('|') { raw.join("\n") } else { fold_lines(&raw) };
+        let breaks = match chomp {
+            's' if !raw.is_empty() => 0,
+            'k' => usize::from(!raw.is_empty()) + trailing,
+            _ => usize::from(!raw.is_empty()),
+        };
+        s.extend(std::iter::repeat_n('\n', breaks));
+        Ok(s)
+    }
+
+    /// The chomping indicator ('c' clip, 's' strip `-`, 'k' keep `+`) and the explicit indent.
+    fn block_header(&self, header: &str, n: usize) -> Result<(char, Option<usize>), String> {
         let mut chomp = 'c';
         let mut explicit: Option<usize> = None;
         for c in header[1..].chars() {
@@ -274,9 +293,13 @@ impl P {
                 _ => return Err(self.err(n, "invalid block scalar header")),
             }
         }
-        // Collect raw lines (blank lines included) that belong to the scalar.
+        Ok((chomp, explicit))
+    }
+
+    /// The scalar's lines (blank ones included) without the content indent, which is the
+    /// explicit one or that of the first non-blank line.
+    fn block_lines(&mut self, ind: usize, mut content_ind: Option<usize>) -> Vec<String> {
         let mut raw: Vec<String> = Vec::new();
-        let mut content_ind = explicit.map(|e| ind + e);
         while self.pos < self.lines.len() {
             let l = &self.lines[self.pos];
             if l.trim().is_empty() {
@@ -292,48 +315,26 @@ impl P {
             raw.push(l[ci..].to_string());
             self.pos += 1;
         }
-        // Trailing blank lines belong to chomping.
-        let mut trailing = 0;
-        while raw.last().is_some_and(|l| l.is_empty()) {
-            raw.pop();
-            trailing += 1;
-        }
-        let mut s = String::new();
-        if literal {
-            s = raw.join("\n");
-        } else {
-            let mut prev_more = false;
-            for (i, l) in raw.iter().enumerate() {
-                let more = l.starts_with(' ') || l.starts_with('\t');
-                if i > 0 {
-                    if l.is_empty() || raw[i - 1].is_empty() || more || prev_more {
-                        s.push('\n');
-                    } else {
-                        s.push(' ');
-                    }
-                }
-                prev_more = more;
-                s.push_str(l);
-            }
-            // Folded: an empty line produced one '\n' above per blank; normalize "\n\n" pairs.
-            s = fold_blank_lines(&s);
-        }
-        if !raw.is_empty() {
-            match chomp {
-                's' => {}
-                'k' => {
-                    s.push('\n');
-                    for _ in 0..trailing {
-                        s.push('\n');
-                    }
-                }
-                _ => s.push('\n'),
-            }
-        } else if chomp == 'k' {
-            for _ in 0..trailing {
-                s.push('\n');
-            }
-        }
-        Ok(s)
+        raw
     }
+}
+
+/// Folded scalar text: lines join with a space, except around blank and more-indented lines.
+fn fold_lines(raw: &[String]) -> String {
+    let mut s = String::new();
+    let mut prev_more = false;
+    for (i, l) in raw.iter().enumerate() {
+        let more = l.starts_with(' ') || l.starts_with('\t');
+        if i > 0 {
+            if l.is_empty() || raw[i - 1].is_empty() || more || prev_more {
+                s.push('\n');
+            } else {
+                s.push(' ');
+            }
+        }
+        prev_more = more;
+        s.push_str(l);
+    }
+    // An empty line produced one '\n' above per blank; normalize "\n\n" pairs.
+    fold_blank_lines(&s)
 }

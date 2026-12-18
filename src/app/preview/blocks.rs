@@ -2,7 +2,7 @@
 
 use super::table::style_fonts;
 use super::{BODY, Builder, Fill, PItem};
-use crate::markdown::{Block, Node, Run};
+use crate::markdown::{Block, ListItem, Node, Run};
 use crate::syntax::Tok;
 use crate::ui::gfx::{self, Color, RectF};
 use crate::ui::theme::{SLOT_FG, SLOT_LINK, SLOT_MUTED};
@@ -72,77 +72,99 @@ impl Builder<'_> {
 
     /// Lays out a node at (x, y) with width w; returns the y after it.
     pub(super) fn node(&mut self, n: &Node, x: f32, y: f32, w: f32, depth: usize) -> f32 {
-        let fg = self.pal.fg;
-        let gap = 10.0;
         match &n.block {
-            Block::Heading(level, runs) => {
-                let fmt = self.f.heads[(*level as usize).clamp(1, 6) - 1].clone();
-                let top = y + if *level <= 2 { 8.0 } else { 4.0 };
-                let h = self.runs(runs, &fmt, x, top, w, fg);
-                let mut y2 = top + h + 4.0;
-                if *level <= 2 {
-                    self.items.push(PItem::Fill { r: RectF::new(x, y2, x + w, y2 + 1.0), fill: Fill::Border });
-                    y2 += 6.0;
-                }
-                y2 + gap * 0.5
-            }
+            Block::Heading(level, runs) => self.heading(*level, runs, x, y, w),
             Block::Para(runs) => {
                 let fmt = self.f.body.clone();
-                y + self.runs(runs, &fmt, x, y, w, fg) + gap
+                y + self.runs(runs, &fmt, x, y, w, self.pal.fg) + GAP
             }
-            Block::Code { text, .. } => {
-                let fmt = self.f.mono.clone();
-                let idx = self.items.len();
-                let h = self.plain(if text.is_empty() { " " } else { text }, &fmt, x + 10.0, y + 8.0, w - 20.0, SLOT_FG);
-                self.items.insert(idx, PItem::Fill { r: RectF::new(x, y, x + w, y + h + 16.0), fill: Fill::CodeBg });
-                y + h + 16.0 + gap
-            }
-            Block::Quote(inner) => {
-                let mut y2 = y;
-                let bar_idx = self.items.len();
-                for c in inner {
-                    y2 = self.node(c, x + 16.0, y2, w - 16.0, depth + 1);
-                }
-                let end = (y2 - gap).max(y + 4.0);
-                self.items.insert(bar_idx, PItem::Fill { r: RectF::new(x, y, x + 4.0, end), fill: Fill::QuoteBar });
-                end + gap
-            }
-            Block::List { ordered, start, items } => {
-                let mut y2 = y;
-                let indent = 26.0;
-                for (k, it) in items.iter().enumerate() {
-                    let marker = match (it.task, ordered) {
-                        (Some(true), _) => "\u{2611}".to_string(),
-                        (Some(false), _) => "\u{2610}".to_string(),
-                        (None, true) => format!("{}.", start + k as u64),
-                        (None, false) => if depth.is_multiple_of(2) { "\u{2022}" } else { "\u{25E6}" }.to_string(),
-                    };
-                    let bf = self.f.bullet.clone();
-                    self.plain(&marker, &bf, x + 4.0, y2, indent, SLOT_MUTED);
-                    // The marker and the item read as one line.
-                    if self.text.ends_with('\n') {
-                        self.text.pop();
-                        self.text.push(' ');
-                    }
-                    let mut y3 = y2;
-                    for (bi, c) in it.blocks.iter().enumerate() {
-                        y3 = self.node(c, x + indent, y3, w - indent, depth + 1);
-                        if bi + 1 == it.blocks.len() {
-                            y3 -= gap * 0.6; // tighter list items
-                        }
-                    }
-                    if it.blocks.is_empty() {
-                        y3 += BODY * 1.4;
-                    }
-                    y2 = y3.max(y2 + BODY);
-                }
-                y2 + gap * 0.6
-            }
+            Block::Code { text, .. } => self.code_block(text, x, y, w),
+            Block::Quote(inner) => self.quote(inner, x, y, w, depth),
+            Block::List { ordered, start, items } => self.list(ordered.then_some(*start), items, x, y, w, depth),
             Block::Rule => {
                 self.items.push(PItem::Fill { r: RectF::new(x, y + 6.0, x + w, y + 8.0), fill: Fill::Border });
-                y + 14.0 + gap
+                y + 14.0 + GAP
             }
-            Block::Table { header, align, rows } => self.table(header, align, rows, x, y, w) + gap,
+            Block::Table { header, align, rows } => self.table(header, align, rows, x, y, w) + GAP,
         }
+    }
+
+    /// Headings of levels 1 and 2 get more room above and a rule below.
+    fn heading(&mut self, level: u8, runs: &[Run], x: f32, y: f32, w: f32) -> f32 {
+        let fmt = self.f.heads[(level as usize).clamp(1, 6) - 1].clone();
+        let major = level <= 2;
+        let top = y + if major { 8.0 } else { 4.0 };
+        let mut bottom = top + self.runs(runs, &fmt, x, top, w, self.pal.fg) + 4.0;
+        if major {
+            self.items.push(PItem::Fill { r: RectF::new(x, bottom, x + w, bottom + 1.0), fill: Fill::Border });
+            bottom += 6.0;
+        }
+        bottom + GAP * 0.5
+    }
+
+    /// Code in the mono font on a background (inserted before the text, to draw under it).
+    fn code_block(&mut self, text: &str, x: f32, y: f32, w: f32) -> f32 {
+        let fmt = self.f.mono.clone();
+        let idx = self.items.len();
+        let h = self.plain(if text.is_empty() { " " } else { text }, &fmt, x + 10.0, y + 8.0, w - 20.0, SLOT_FG);
+        self.items.insert(idx, PItem::Fill { r: RectF::new(x, y, x + w, y + h + 16.0), fill: Fill::CodeBg });
+        y + h + 16.0 + GAP
+    }
+
+    /// Indented blocks with a bar on their left.
+    fn quote(&mut self, inner: &[Node], x: f32, y: f32, w: f32, depth: usize) -> f32 {
+        let bar_idx = self.items.len();
+        let mut bottom = y;
+        for c in inner {
+            bottom = self.node(c, x + 16.0, bottom, w - 16.0, depth + 1);
+        }
+        let end = (bottom - GAP).max(y + 4.0);
+        self.items.insert(bar_idx, PItem::Fill { r: RectF::new(x, y, x + 4.0, end), fill: Fill::QuoteBar });
+        end + GAP
+    }
+
+    /// The items of a list; `first_number` is None for a bulleted list.
+    fn list(&mut self, first_number: Option<u64>, items: &[ListItem], x: f32, y: f32, w: f32, depth: usize) -> f32 {
+        let mut bottom = y;
+        for (k, item) in items.iter().enumerate() {
+            let marker = list_marker(item.task, first_number.map(|n| n + k as u64), depth);
+            bottom = self.list_item(&marker, item, x, bottom, w, depth);
+        }
+        bottom + GAP * 0.6
+    }
+
+    /// The marker, then the item's blocks indented beside it (tighter than plain blocks).
+    fn list_item(&mut self, marker: &str, item: &ListItem, x: f32, y: f32, w: f32, depth: usize) -> f32 {
+        const INDENT: f32 = 26.0;
+        let bullet = self.f.bullet.clone();
+        self.plain(marker, &bullet, x + 4.0, y, INDENT, SLOT_MUTED);
+        // The marker and the item read as one line.
+        if self.text.ends_with('\n') {
+            self.text.pop();
+            self.text.push(' ');
+        }
+        let mut bottom = y;
+        for c in &item.blocks {
+            bottom = self.node(c, x + INDENT, bottom, w - INDENT, depth + 1);
+        }
+        if item.blocks.is_empty() {
+            bottom += BODY * 1.4;
+        } else {
+            bottom -= GAP * 0.6;
+        }
+        bottom.max(y + BODY)
+    }
+}
+
+/// Space after a block.
+const GAP: f32 = 10.0;
+
+/// A task box, the item's number, or a bullet that alternates with the nesting depth.
+fn list_marker(task: Option<bool>, number: Option<u64>, depth: usize) -> String {
+    match (task, number) {
+        (Some(true), _) => "\u{2611}".to_string(),
+        (Some(false), _) => "\u{2610}".to_string(),
+        (None, Some(n)) => format!("{n}."),
+        (None, None) => if depth.is_multiple_of(2) { "\u{2022}" } else { "\u{25E6}" }.to_string(),
     }
 }

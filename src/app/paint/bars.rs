@@ -1,98 +1,148 @@
-//! The find bar, its focus rings, and the status bar.
+//! The find bar (and the go-to-line bar), its focus rings, buttons and one-line fields.
 
 use super::outline;
-use crate::app::find::FindButton;
-use crate::app::logic::{self, StatusInfo, StatusKind};
+use crate::app::find::{FindButton, FindState};
 use crate::app::textinput::TextInput;
 use crate::app::{App, Focus};
 use crate::ui::gfx::{self, RectF};
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+
+type BarHits = Vec<(RectF, FindButton)>;
+
+/// The rows of the bar. Sizes follow the Windows "Text size" setting (`u`).
+struct BarRows {
+    bar: RectF,
+    u: f32,
+    row_h: f32,
+    /// Top of the first row, and of a line of text centred in it.
+    y0: f32,
+    ty: f32,
+}
 
 impl App {
     pub(super) fn paint_find_bar(&mut self) {
         let Some(bar) = self.geom.find_bar else { return };
         self.surface.fill(bar, self.look.pal.chrome_bg);
         self.surface.fill(RectF::new(bar.l, bar.b - 1.0, bar.r, bar.b), self.look.pal.border);
-        let ui = self.look.fonts.ui.clone();
-        // Sizes follow the Windows "Text size" setting.
         let u = self.ui_scale();
-        let mut hits: Vec<(RectF, FindButton)> = Vec::new();
-        let row_h = 26.0 * u;
-        let y0 = bar.t + 4.0 * u;
-        let ty = y0 + (row_h - self.look.fonts.ui_m.line_h) / 2.0;
-        if self.find.goto.is_some() {
-            let w = self.text_at("Go to line:", &ui, 10.0 * u, ty, 200.0 * u, self.look.pal.fg);
-            let fr = RectF::xywh(20.0 * u + w, y0, 160.0 * u, row_h);
-            let t = self.find.goto.take().unwrap();
-            self.paint_field(fr, &t, self.focus == Focus::Goto, 13);
-            self.find.goto = Some(t);
-            hits.push((fr, FindButton::GotoField));
-            self.text_at("line or line:column, Enter to go, Esc to close", &ui, fr.r + 12.0 * u, ty, bar.w() - fr.r - 60.0 * u, self.look.pal.muted);
-            let cb = RectF::xywh(bar.r - 34.0 * u, y0, 26.0 * u, row_h);
-            let hover = self.find.hover == Some(FindButton::Close);
-            self.paint_button(cb, "", false, hover);
-            self.draw_x(cb, self.look.pal.fg, if hover { self.look.pal.button_hover } else { self.look.pal.button_bg });
-            hits.push((cb, FindButton::Close));
-            self.paint_bar_focus(&hits);
-            self.find.hits = hits;
-            return;
+        let (row_h, y0) = (26.0 * u, bar.t + 4.0 * u);
+        let rows = BarRows { bar, u, row_h, y0, ty: y0 + (row_h - self.look.fonts.ui_m.line_h) / 2.0 };
+        let hits = if self.find.goto.is_some() { self.paint_goto_bar(&rows) } else { self.paint_search_bar(&rows) };
+        self.paint_bar_focus(&hits);
+        self.find.hits = hits;
+    }
+
+    /// "Go to line:", the field, a hint and the close button.
+    fn paint_goto_bar(&mut self, rows: &BarRows) -> BarHits {
+        let (ui, u) = (self.look.fonts.ui.clone(), rows.u);
+        let label_w = self.text_at("Go to line:", &ui, 10.0 * u, rows.ty, 200.0 * u, self.look.pal.fg);
+        let field = RectF::xywh(20.0 * u + label_w, rows.y0, 160.0 * u, rows.row_h);
+        self.paint_bar_field(field, FindButton::GotoField);
+        self.text_at("line or line:column, Enter to go, Esc to close", &ui, field.r + 12.0 * u, rows.ty, rows.bar.w() - field.r - 60.0 * u, self.look.pal.muted);
+        vec![(field, FindButton::GotoField), self.paint_bar_close(rows)]
+    }
+
+    /// The replace toggle, the find field, match counter, options, previous/next, close, and
+    /// the replace row when it is shown.
+    fn paint_search_bar(&mut self, rows: &BarRows) -> BarHits {
+        let u = rows.u;
+        let mut hits = Vec::new();
+        let toggle = RectF::xywh(6.0 * u, rows.y0, 22.0 * u, rows.row_h);
+        self.paint_button(toggle, if self.find.replace { "\u{25BE}" } else { "\u{25B8}" }, false, self.find.hover == Some(FindButton::ToggleReplace));
+        hits.push((toggle, FindButton::ToggleReplace));
+        let field_w = (rows.bar.w() * 0.35).clamp(160.0 * u, 420.0 * u);
+        let field = RectF::xywh(34.0 * u, rows.y0, field_w, rows.row_h);
+        self.paint_bar_field(field, FindButton::FindField);
+        hits.push((field, FindButton::FindField));
+        let x = self.paint_match_counter(field.r + 8.0 * u, rows);
+        let x = self.paint_option_buttons(&mut hits, x, rows);
+        self.paint_nav_buttons(&mut hits, x + 6.0 * u, rows);
+        hits.push(self.paint_bar_close(rows));
+        if self.find.replace {
+            self.paint_replace_row(&mut hits, field_w, rows);
         }
-        // Toggle replace.
-        let tb = RectF::xywh(6.0 * u, y0, 22.0 * u, row_h);
-        self.paint_button(tb, if self.find.replace { "\u{25BE}" } else { "\u{25B8}" }, false, self.find.hover == Some(FindButton::ToggleReplace));
-        hits.push((tb, FindButton::ToggleReplace));
-        let field_w = (bar.w() * 0.35).clamp(160.0 * u, 420.0 * u);
-        let fr = RectF::xywh(34.0 * u, y0, field_w, row_h);
-        let t = std::mem::take(&mut self.find.find);
-        self.paint_field(fr, &t, self.focus == Focus::Find, 11);
-        self.find.find = t;
-        hits.push((fr, FindButton::FindField));
-        let mut x = fr.r + 8.0 * u;
+        hits
+    }
+
+    /// "3 of 12" (or the search error) at `x`. Returns where the next control goes.
+    fn paint_match_counter(&mut self, x: f32, rows: &BarRows) -> f32 {
+        let ui = self.look.fonts.ui.clone();
         let counter = self.match_counter();
-        let cc = if self.find.error.is_some() { self.look.pal.error } else { self.look.pal.muted };
-        let cw = self.text_at(&counter, &ui, x, ty, 180.0 * u, cc);
-        x += cw.max(70.0 * u) + 8.0 * u;
-        for (label, b, on) in [
+        let color = if self.find.error.is_some() { self.look.pal.error } else { self.look.pal.muted };
+        let w = self.text_at(&counter, &ui, x, rows.ty, 180.0 * rows.u, color);
+        x + w.max(70.0 * rows.u) + 8.0 * rows.u
+    }
+
+    /// Case, whole word, regex and all-tabs toggles. Returns where the next control goes.
+    fn paint_option_buttons(&mut self, hits: &mut BarHits, mut x: f32, rows: &BarRows) -> f32 {
+        let (ui, u) = (self.look.fonts.ui.clone(), rows.u);
+        let options = [
             ("Aa", FindButton::Case, self.find.case),
             ("W", FindButton::Word, self.find.word),
             (".*", FindButton::Regex, self.find.regex),
             ("All tabs", FindButton::AllTabs, self.find.all_tabs),
-        ] {
+        ];
+        for (label, b, on) in options {
             let w = self.text_width(label, &ui) + 14.0 * u;
-            let r = RectF::xywh(x, y0, w.max(28.0 * u), row_h);
+            let r = RectF::xywh(x, rows.y0, w.max(28.0 * u), rows.row_h);
             self.paint_button(r, label, on, self.find.hover == Some(b));
             hits.push((r, b));
             x = r.r + 4.0 * u;
         }
-        x += 6.0 * u;
+        x
+    }
+
+    /// Previous and next match.
+    fn paint_nav_buttons(&mut self, hits: &mut BarHits, mut x: f32, rows: &BarRows) {
         for (label, b) in [("\u{2191}", FindButton::Prev), ("\u{2193}", FindButton::Next)] {
-            let r = RectF::xywh(x, y0, 28.0 * u, row_h);
+            let r = RectF::xywh(x, rows.y0, 28.0 * rows.u, rows.row_h);
+            self.paint_button(r, label, false, self.find.hover == Some(b));
+            hits.push((r, b));
+            x = r.r + 4.0 * rows.u;
+        }
+    }
+
+    /// The close button at the right end of the first row.
+    fn paint_bar_close(&mut self, rows: &BarRows) -> (RectF, FindButton) {
+        let u = rows.u;
+        let r = RectF::xywh(rows.bar.r - 34.0 * u, rows.y0, 26.0 * u, rows.row_h);
+        let hover = self.find.hover == Some(FindButton::Close);
+        self.paint_button(r, "", false, hover);
+        self.draw_x(r, self.look.pal.fg, if hover { self.look.pal.button_hover } else { self.look.pal.button_bg });
+        (r, FindButton::Close)
+    }
+
+    /// The replace field with Replace and Replace All, below the find field.
+    fn paint_replace_row(&mut self, hits: &mut BarHits, field_w: f32, rows: &BarRows) {
+        let (ui, u) = (self.look.fonts.ui.clone(), rows.u);
+        let y1 = rows.y0 + rows.row_h + 6.0 * u;
+        let field = RectF::xywh(34.0 * u, y1, field_w, rows.row_h);
+        self.paint_bar_field(field, FindButton::ReplaceField);
+        hits.push((field, FindButton::ReplaceField));
+        let mut x = field.r + 8.0 * u;
+        for (label, b) in [("Replace", FindButton::ReplaceOne), ("Replace All", FindButton::ReplaceAll)] {
+            let w = self.text_width(label, &ui) + 16.0 * u;
+            let r = RectF::xywh(x, y1, w, rows.row_h);
             self.paint_button(r, label, false, self.find.hover == Some(b));
             hits.push((r, b));
             x = r.r + 4.0 * u;
         }
-        let cb = RectF::xywh(bar.r - 34.0 * u, y0, 26.0 * u, row_h);
-        let hover = self.find.hover == Some(FindButton::Close);
-        self.paint_button(cb, "", false, hover);
-        self.draw_x(cb, self.look.pal.fg, if hover { self.look.pal.button_hover } else { self.look.pal.button_bg });
-        hits.push((cb, FindButton::Close));
-        if self.find.replace {
-            let y1 = y0 + row_h + 6.0 * u;
-            let rr = RectF::xywh(34.0 * u, y1, field_w, row_h);
-            let t = std::mem::take(&mut self.find.repl);
-            self.paint_field(rr, &t, self.focus == Focus::Replace, 12);
-            self.find.repl = t;
-            hits.push((rr, FindButton::ReplaceField));
-            let mut x = rr.r + 8.0 * u;
-            for (label, b) in [("Replace", FindButton::ReplaceOne), ("Replace All", FindButton::ReplaceAll)] {
-                let w = self.text_width(label, &ui) + 16.0 * u;
-                let r = RectF::xywh(x, y1, w, row_h);
-                self.paint_button(r, label, false, self.find.hover == Some(b));
-                hits.push((r, b));
-                x = r.r + 4.0 * u;
-            }
+    }
+
+    /// One of the bar's fields. It is moved out while painting, as `paint_field` borrows
+    /// `self`; its accessibility ids are 11 (find), 12 (replace) and 13 (go to line).
+    fn paint_bar_field(&mut self, r: RectF, field: FindButton) {
+        let (focus, id) = match field {
+            FindButton::FindField => (Focus::Find, 11),
+            FindButton::ReplaceField => (Focus::Replace, 12),
+            _ => (Focus::Goto, 13),
+        };
+        let Some(slot) = field_slot(&mut self.find, field) else { return };
+        let input = std::mem::take(slot);
+        self.paint_field(r, &input, self.focus == focus, id);
+        if let Some(slot) = field_slot(&mut self.find, field) {
+            *slot = input;
         }
-        self.paint_bar_focus(&hits);
-        self.find.hits = hits;
     }
 
     /// The focus ring of the bar button that has keyboard focus.
@@ -126,8 +176,8 @@ impl App {
         }
     }
 
-    /// Paints a single-line input field (text, selection, caret).
-    /// Draws a one-line field; `id` is its accessibility node (positions are recorded for it).
+    /// Draws a one-line field (text, selection, caret); `id` is its accessibility node
+    /// (positions are recorded for it).
     pub(in crate::app) fn paint_field(&mut self, r: RectF, t: &TextInput, focused: bool, id: u32) {
         self.surface.fill(r, if focused { self.look.pal.accent } else { self.look.pal.input_border });
         // The focused field has a 2 DIP border in the accent colour.
@@ -140,99 +190,55 @@ impl App {
         let x0 = inner.l + 6.0 - t.scroll_x;
         let y0 = inner.t + (inner.h() - self.look.fonts.ui_m.line_h) / 2.0;
         self.surface.push_clip(inner);
-        let to_u16 = |c: usize| -> u32 { text.chars().take(c).map(|ch| ch.len_utf16() as u32).sum() };
-        for s in t.ed.selections() {
-            if !s.is_empty() {
-                let (a, b) = (to_u16(s.start()), to_u16(s.end()));
-                for rr in gfx::range_rects(&l, a, b - a) {
-                    self.surface.fill(RectF::new(x0 + rr.l, y0 + rr.t, x0 + rr.r, y0 + rr.b), if focused { self.look.pal.selection } else { self.look.pal.selection_inactive });
-                }
-                // Selected text in the selection foreground.
-                gfx::set_effect(&self.dw, &l, crate::syntax::Tok::Selected as usize, a, b - a);
-            }
-        }
+        self.paint_field_selections(t, &l, x0, y0, focused);
         self.surface.draw_layout(&self.dw, &l, x0, y0, self.look.pal.fg, &self.look.slots);
-        // Exact character positions, for UI Automation.
-        let mut xs = Vec::with_capacity(text.len() + 1);
-        let mut u = 0u32;
-        xs.push(x0 + gfx::hit_position(&l, 0, false).0);
-        for ch in text.chars().take(2000) {
-            u += ch.len_utf16() as u32;
-            xs.push(x0 + gfx::hit_position(&l, u, false).0);
-        }
-        self.uia.fields.push((id, RectF::new(inner.l, y0, inner.r, y0 + self.look.fonts.ui_m.line_h), xs));
+        let line_h = self.look.fonts.ui_m.line_h;
+        self.uia.fields.push((id, RectF::new(inner.l, y0, inner.r, y0 + line_h), char_edges(&text, &l, x0)));
         if focused {
-            let (cx, _, _) = gfx::hit_position(&l, to_u16(t.ed.primary().head), false);
-            let caret = RectF::xywh(x0 + cx, y0, self.caret_width().max(1.5), self.look.fonts.ui_m.line_h);
+            let (cx, _, _) = gfx::hit_position(&l, utf16_len(&text, t.ed.primary().head), false);
+            let caret = RectF::xywh(x0 + cx, y0, self.caret_width().max(1.5), line_h);
             self.surface.fill(caret, self.look.pal.caret);
             self.uia.field_caret = Some(caret);
         }
         self.surface.pop_clip();
     }
 
-    // ------------------------------------------------------------------ status bar
-
-    pub(super) fn paint_status(&mut self, r: RectF) {
-        self.surface.fill(r, self.look.pal.status_bg);
-        self.surface.fill(RectF::new(r.l, r.t, r.r, r.t + 1.0), self.look.pal.border);
-        let d = self.doc();
-        let e = &d.editor;
-        let p = e.primary();
-        let line = e.line_of(p.head);
-        let col = crate::editor::movement::display_col(&e.rope, p.head, e.tab_width);
-        let sel_chars: usize = e.selections().iter().map(|s| s.len()).sum();
-        let sel_lines = if p.is_empty() { 0 } else { e.line_of(p.end()) - e.line_of(p.start()) + 1 };
-        let lang = self.current_lang();
-        let enc = d.encoding.name();
-        let le = d.line_ending.name();
-        let msg = if self.status_msg.is_empty() && !d.loaded { "Loading...".to_string() } else { self.status_msg.clone() };
-        let info = StatusInfo {
-            line,
-            col,
-            sel_chars,
-            sel_lines,
-            carets: e.selections().len(),
-            total_chars: e.len_chars(),
-            indent: (e.insert_spaces, e.tab_width),
-            encoding: enc,
-            line_ending: le,
-            language: lang.name(),
-            wrap: d.word_wrap,
-            modified: d.is_dirty(),
-            message: &msg,
-        };
-        let items = logic::status_items(&info);
-        let ui = self.look.fonts.ui.clone();
-        let ty = r.t + (r.h() - self.look.fonts.ui_m.line_h) / 2.0;
-        let mut hits = Vec::new();
-        // Right-aligned items.
-        let mut x = r.r - 10.0;
-        let mut right: Vec<(StatusKind, String, f32)> = Vec::new();
-        for it in items.iter().skip(1).rev() {
-            if it.text.is_empty() {
-                continue;
+    /// Selection backgrounds, and the selected text in the selection foreground.
+    fn paint_field_selections(&mut self, t: &TextInput, l: &IDWriteTextLayout, x0: f32, y0: f32, focused: bool) {
+        let text = t.text();
+        let fill = if focused { self.look.pal.selection } else { self.look.pal.selection_inactive };
+        for s in t.ed.selections().iter().filter(|s| !s.is_empty()) {
+            let (a, b) = (utf16_len(&text, s.start()), utf16_len(&text, s.end()));
+            for rr in gfx::range_rects(l, a, b - a) {
+                self.surface.fill(RectF::new(x0 + rr.l, y0 + rr.t, x0 + rr.r, y0 + rr.b), fill);
             }
-            let w = self.text_width(&it.text, &ui) + 16.0;
-            x -= w;
-            right.push((it.kind, it.text.clone(), x));
+            gfx::set_effect(&self.dw, l, crate::syntax::Tok::Selected as usize, a, b - a);
         }
-        let msg_w = (x - 20.0).max(0.0);
-        self.uia.status = vec![(RectF::new(r.l, r.t, r.l + 10.0 + msg_w, r.b), StatusKind::Message, items[0].text.clone())];
-        let mc = if msg.starts_with("Cannot") || msg.contains("failed") { self.look.pal.error } else { self.look.pal.status_fg };
-        self.text_at(&items[0].text, &ui, r.l + 10.0, ty, msg_w, mc);
-        for (kind, text, x) in right {
-            let w = self.text_width(&text, &ui) + 16.0;
-            let hr = RectF::new(x, r.t + 1.0, x + w, r.b);
-            self.uia.status.push((hr, kind, text.clone()));
-            let clickable = matches!(kind, StatusKind::Indent | StatusKind::Encoding | StatusKind::LineEnding | StatusKind::Language | StatusKind::Wrap | StatusKind::Position);
-            if clickable && self.mouse.hover_status == Some(kind) {
-                self.surface.fill(hr, self.look.pal.status_hover);
-            }
-            self.text_at(&text, &ui, x + 8.0, ty, w, self.look.pal.status_fg);
-            if clickable {
-                hits.push((hr, kind));
-            }
-        }
-        self.geom.status_hits = hits;
     }
+}
+
+/// The text field of the find state behind a bar field button.
+fn field_slot(find: &mut FindState, field: FindButton) -> Option<&mut TextInput> {
+    match field {
+        FindButton::FindField => Some(&mut find.find),
+        FindButton::ReplaceField => Some(&mut find.repl),
+        _ => find.goto.as_mut(),
+    }
+}
+
+/// UTF-16 length of the first `chars` characters of `text`.
+fn utf16_len(text: &str, chars: usize) -> u32 {
+    text.chars().take(chars).map(|ch| ch.len_utf16() as u32).sum()
+}
+
+/// Exact x of every character edge (the first 2000 characters), for UI Automation.
+fn char_edges(text: &str, l: &IDWriteTextLayout, x0: f32) -> Vec<f32> {
+    let mut xs = Vec::with_capacity(text.len() + 1);
+    let mut u = 0u32;
+    xs.push(x0 + gfx::hit_position(l, 0, false).0);
+    for ch in text.chars().take(2000) {
+        u += ch.len_utf16() as u32;
+        xs.push(x0 + gfx::hit_position(l, u, false).0);
+    }
+    xs
 }

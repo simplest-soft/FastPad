@@ -135,42 +135,47 @@ pub(super) fn clear_rows(s: &mut Surface, f: &Frame, memo: Option<&RowMemo>, shi
         s.fill(g.gutter, pal.gutter_bg);
         return;
     };
-    let row_bg = |s: &mut Surface, t: f32, b: f32| {
-        let (t, b) = (t.max(g.editor.t), b.min(g.editor.b));
-        if b > t {
-            s.fill(RectF::new(g.editor.l, t, g.editor.r, b), pal.bg);
-            s.fill(RectF::new(g.gutter.l, t, g.gutter.r, b), pal.gutter_bg);
-        }
-    };
     let mut old_tail = f32::from_bits(mm.tail);
-    if shift != 0.0
-        && let Some(hdc) = s.memory_dc()
-    {
-        // Move the gutter and text pixels; the band that scrolls in is cleared.
-        let sc = f.scale;
-        let rc = windows::Win32::Foundation::RECT {
-            left: (g.editor.l * sc).round() as i32,
-            top: (g.text.t * sc).round() as i32,
-            right: (g.vscroll.l * sc).round() as i32,
-            bottom: (g.text.b * sc).round() as i32,
-        };
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ScrollDC(hdc, 0, (shift * sc).round() as i32, Some(&rc), Some(&rc), None, None);
-        }
+    if shift != 0.0 && scroll_kept_rows(s, f, shift) {
+        // The band that scrolls in is cleared.
         if shift > 0.0 {
-            row_bg(s, g.text.t, g.text.t + shift);
+            clear_band(s, g, pal, g.text.t, g.text.t + shift);
         } else {
-            row_bg(s, g.text.b + shift, g.text.b);
+            clear_band(s, g, pal, g.text.b + shift, g.text.b);
         }
         old_tail += shift;
     }
-    for (p, d) in f.placed.iter().zip(f.dirty) {
-        if *d {
-            row_bg(s, f.row_top(p), f.row_bottom(p));
-        }
+    for p in f.dirty_rows() {
+        clear_band(s, g, pal, f.row_top(p), f.row_bottom(p));
     }
     if old_tail != tail {
-        row_bg(s, f.ty + old_tail.min(tail), g.editor.b);
+        clear_band(s, g, pal, f.ty + old_tail.min(tail), g.editor.b);
+    }
+}
+
+/// Moves the gutter and text pixels down by `shift` DIPs (up when negative) in the GDI
+/// bitmap. False when there is no bitmap to scroll (Direct2D).
+fn scroll_kept_rows(s: &mut Surface, f: &Frame, shift: f32) -> bool {
+    let Some(hdc) = s.memory_dc() else { return false };
+    let (g, sc) = (f.g, f.scale);
+    let rc = windows::Win32::Foundation::RECT {
+        left: (g.editor.l * sc).round() as i32,
+        top: (g.text.t * sc).round() as i32,
+        right: (g.vscroll.l * sc).round() as i32,
+        bottom: (g.text.b * sc).round() as i32,
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ScrollDC(hdc, 0, (shift * sc).round() as i32, Some(&rc), Some(&rc), None, None);
+    }
+    true
+}
+
+/// Clears the band from `top` to `bottom` of the editor and the gutter.
+fn clear_band(s: &mut Surface, g: &Geom, pal: &Palette, top: f32, bottom: f32) {
+    let (t, b) = (top.max(g.editor.t), bottom.min(g.editor.b));
+    if b > t {
+        s.fill(RectF::new(g.editor.l, t, g.editor.r, b), pal.bg);
+        s.fill(RectF::new(g.gutter.l, t, g.gutter.r, b), pal.gutter_bg);
     }
 }
 
@@ -279,7 +284,7 @@ pub(super) fn paint_text(s: &mut Surface, f: &Frame, dw: &Dw, look: &Appearance,
         if let Some(l) = &p.entry.layout {
             s.draw_layout(dw, l, f.tx, y, look.pal.fg, &look.slots);
         } else if p.entry.long {
-            draw_long_line(s, dw, &look.fonts.editor, &p.entry, f.tx, y, scroll_x, g.text.w(), &f.m, f.wrap_cols, look.pal.fg, &look.slots);
+            draw_long_line(s, dw, look, f, p, scroll_x);
         }
         let (ls, le) = (p.start_char, p.start_char + p.entry.chars);
         for mk in marks.iter().filter(|mk| mk.0 < le && mk.1 > ls) {

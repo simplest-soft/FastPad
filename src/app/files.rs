@@ -15,92 +15,99 @@ impl App {
     /// or failed.
     pub fn save_doc(&mut self, idx: usize, save_as: bool) -> bool {
         self.ensure_loaded(idx);
-        let hwnd = self.hwnd;
-        let (path, title, dir) = {
-            let d = &self.ws.docs.as_slice()[idx];
-            (d.path.clone(), d.title(), d.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
-        };
-        let target = if save_as || path.is_none() {
-            let suggested = if path.is_some() { title.clone() } else { format!("{title}.txt") };
-            match platform::save_file_dialog(hwnd, &suggested, dir.as_deref()) {
-                Some(p) => p,
-                None => return false,
-            }
-        } else {
-            path.clone().unwrap()
-        };
-        // Warn about characters the encoding cannot represent.
-        let enc = self.ws.docs.as_slice()[idx].encoding;
-        if let Some((pos, ch)) = first_unencodable(&self.ws.docs.as_slice()[idx].editor.rope, enc) {
-            let line = self.ws.docs.as_slice()[idx].editor.line_of(pos) + 1;
-            let a = platform::message_box(
-                hwnd,
-                &format!(
-                    "The character '{ch}' (U+{:04X}) on line {line} cannot be saved in {}.\n\nYes: save as UTF-8 instead\nNo: save anyway (unsupported characters become '?')",
-                    ch as u32,
-                    enc.name()
-                ),
-                "Lightpad",
-                Buttons::YesNoCancel,
-                Icon::Warning,
-            );
-            match a {
-                Answer::Yes => self.ws.docs.get_mut(idx).unwrap().encoding = Encoding::Utf8,
-                Answer::No => {}
-                _ => return false,
+        let path = self.ws.docs.as_slice()[idx].path.clone();
+        let Some(target) = self.choose_save_path(idx, save_as) else { return false };
+        if !self.confirm_encoding_loss(idx) {
+            return false;
+        }
+        let same_file = !save_as && path.as_deref() == Some(target.as_path());
+        if same_file && !self.confirm_overwrite_changed(idx, &target) {
+            return false;
+        }
+        if let Err(e) = self.ws.docs.get_mut(idx).unwrap().save_to(&target) {
+            platform::error_box(self.hwnd, &format!("Cannot save {}:\n{e}", target.display()));
+            return false;
+        }
+        self.after_save(idx, &target);
+        true
+    }
+
+    /// The document's own path, or one asked for with the Save As dialog (always when
+    /// `save_as`). None if cancelled.
+    fn choose_save_path(&self, idx: usize, save_as: bool) -> Option<PathBuf> {
+        let d = &self.ws.docs.as_slice()[idx];
+        match &d.path {
+            Some(p) if !save_as => Some(p.clone()),
+            path => {
+                let title = d.title();
+                let suggested = if path.is_some() { title } else { format!("{title}.txt") };
+                let dir = path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+                platform::save_file_dialog(self.hwnd, &suggested, dir.as_deref())
             }
         }
-        // Warn before overwriting a file that changed on disk.
-        if !save_as && path.as_deref() == Some(target.as_path()) {
-            let d = &self.ws.docs.as_slice()[idx];
-            if d.disk_state() == DiskState::Modified {
-                let a = platform::message_box(
-                    hwnd,
-                    &format!("{} has been changed by another program since it was opened.\n\nOverwrite it?", target.display()),
-                    "Lightpad",
-                    Buttons::YesNo,
-                    Icon::Warning,
-                );
-                if a != Answer::Yes {
-                    return false;
-                }
-            }
+    }
+
+    /// Warns about characters the encoding cannot represent: Yes switches to UTF-8, No saves
+    /// anyway. False if cancelled.
+    fn confirm_encoding_loss(&mut self, idx: usize) -> bool {
+        let d = &self.ws.docs.as_slice()[idx];
+        let enc = d.encoding;
+        let Some((pos, ch)) = first_unencodable(&d.editor.rope, enc) else { return true };
+        let line = d.editor.line_of(pos) + 1;
+        let question = format!(
+            "The character '{ch}' (U+{:04X}) on line {line} cannot be saved in {}.\n\nYes: save as UTF-8 instead\nNo: save anyway (unsupported characters become '?')",
+            ch as u32,
+            enc.name()
+        );
+        match platform::message_box(self.hwnd, &question, "Lightpad", Buttons::YesNoCancel, Icon::Warning) {
+            Answer::Yes => self.ws.docs.get_mut(idx).unwrap().encoding = Encoding::Utf8,
+            Answer::No => {}
+            _ => return false,
         }
-        let r = self.ws.docs.get_mut(idx).unwrap().save_to(&target);
-        match r {
-            Err(e) => {
-                platform::error_box(hwnd, &format!("Cannot save {}:\n{e}", target.display()));
-                false
-            }
-            Ok(()) => {
-                let d = &self.ws.docs.as_slice()[idx];
-                let id = d.id;
-                if d.has_recovery {
-                    self.ws.docs.get_mut(idx).unwrap().has_recovery = false;
-                    self.persist.send(PersistMsg::Remove { doc: id });
-                }
-                if self.ws.docs.as_slice()[idx].language.is_none() {
-                    self.ensure_highlighter(idx);
-                }
-                let is_settings = canonical_key(&target) == canonical_key(&self.settings_path);
-                self.set_status(format!("Saved {}", target.display()));
-                self.update_title();
-                self.schedule_checkpoint();
-                if is_settings {
-                    let loaded = Settings::load(&self.settings_path);
-                    // Unknown keys are ignored; say so where keyboard users see it too.
-                    let text = self.ws.docs.as_slice()[idx].editor.rope.to_string();
-                    let unknown: Vec<String> = crate::config::unknown_keys(&text).into_iter().map(|k| format!("\"{}\"", k.2)).collect();
-                    if !unknown.is_empty() {
-                        self.set_status(format!("Saved {}. Unknown settings ignored: {}", target.display(), unknown.join(", ")));
-                    }
-                    self.settings_errors.extend(loaded.errors);
-                    self.apply_settings(loaded.settings);
-                    self.report_settings_errors();
-                }
-                true
-            }
+        true
+    }
+
+    /// Asks before overwriting a file that changed on disk. False if not confirmed.
+    fn confirm_overwrite_changed(&self, idx: usize, target: &Path) -> bool {
+        if self.ws.docs.as_slice()[idx].disk_state() != DiskState::Modified {
+            return true;
         }
+        let question = format!("{} has been changed by another program since it was opened.\n\nOverwrite it?", target.display());
+        platform::message_box(self.hwnd, &question, "Lightpad", Buttons::YesNo, Icon::Warning) == Answer::Yes
+    }
+
+    /// Drops the recovery copy, reports the save, and applies the settings file when it was
+    /// the one saved.
+    fn after_save(&mut self, idx: usize, target: &Path) {
+        let d = self.ws.docs.get_mut(idx).unwrap();
+        if d.has_recovery {
+            d.has_recovery = false;
+            let doc = d.id;
+            self.persist.send(PersistMsg::Remove { doc });
+        }
+        if self.ws.docs.as_slice()[idx].language.is_none() {
+            self.ensure_highlighter(idx);
+        }
+        self.set_status(format!("Saved {}", target.display()));
+        self.update_title();
+        self.schedule_checkpoint();
+        if canonical_key(target) == canonical_key(&self.settings_path) {
+            self.reload_saved_settings(idx, target);
+        }
+    }
+
+    /// Applies the settings file just saved. Unknown keys are ignored; the status bar says so
+    /// where keyboard users see it too.
+    fn reload_saved_settings(&mut self, idx: usize, target: &Path) {
+        let loaded = Settings::load(&self.settings_path);
+        let text = self.ws.docs.as_slice()[idx].editor.rope.to_string();
+        let unknown: Vec<String> = crate::config::unknown_keys(&text).into_iter().map(|k| format!("\"{}\"", k.2)).collect();
+        if !unknown.is_empty() {
+            self.set_status(format!("Saved {}. Unknown settings ignored: {}", target.display(), unknown.join(", ")));
+        }
+        self.settings_errors.extend(loaded.errors);
+        self.apply_settings(loaded.settings);
+        self.report_settings_errors();
     }
 
     /// Closes the tab at `idx`. A tab with unsaved changes asks first (Save, Don't Save,
@@ -110,36 +117,14 @@ impl App {
         if idx >= self.ws.docs.len() {
             return false;
         }
-        let dirty = self.ws.docs.as_slice()[idx].is_dirty();
-        if dirty {
-            let title = self.ws.docs.as_slice()[idx].title();
-            let a = platform::message_box(self.hwnd, &format!("Save changes to {title}?"), "Lightpad", Buttons::YesNoCancel, Icon::Question);
-            match a {
-                Answer::Yes => {
-                    if !self.save_doc(idx, false) {
-                        return false;
-                    }
-                }
-                Answer::No => {}
-                _ => return false,
-            }
+        if self.ws.docs.as_slice()[idx].is_dirty() && !self.offer_save_before_close(idx) {
+            return false;
         }
         self.checkpoint_doc(idx, true);
         let d = self.ws.docs.remove(idx);
         self.ws.hl.remove(&d.id);
-        let empty_untitled = d.path.is_none() && d.loaded && d.editor.len_chars() == 0;
-        if !empty_untitled && self.ws.closed.limit > 0 {
-            let content = if d.loaded && d.is_dirty() { Some(d.editor.rope.clone()) } else { None };
-            let mut meta = d.meta();
-            meta.has_recovery = d.has_recovery || (d.loaded && d.is_dirty());
-            let evicted = self.ws.closed.push(ClosedTab { meta, content });
-            self.drop_closed(evicted);
-        } else if d.has_recovery {
-            self.persist.send(PersistMsg::Remove { doc: d.id });
-        }
-        if self.compare.as_ref().is_some_and(|c| c.involves(d.id)) {
-            // Keep the comparison (it holds snapshots); refresh will skip the closed doc.
-        }
+        // A comparison involving the document is kept (it holds snapshots); refresh skips it.
+        self.remember_closed(d);
         if self.ws.docs.is_empty() {
             self.new_tab();
         } else {
@@ -148,6 +133,32 @@ impl App {
         }
         self.schedule_checkpoint();
         true
+    }
+
+    /// Save, Don't Save or Cancel. False if cancelled or the save failed.
+    fn offer_save_before_close(&mut self, idx: usize) -> bool {
+        let title = self.ws.docs.as_slice()[idx].title();
+        match platform::message_box(self.hwnd, &format!("Save changes to {title}?"), "Lightpad", Buttons::YesNoCancel, Icon::Question) {
+            Answer::Yes => self.save_doc(idx, false),
+            Answer::No => true,
+            _ => false,
+        }
+    }
+
+    /// Puts a closed document in the closed-tab history, with its unsaved content (empty
+    /// untitled tabs are not kept); otherwise drops its recovery copy.
+    fn remember_closed(&mut self, d: Document) {
+        let empty_untitled = d.path.is_none() && d.loaded && d.editor.len_chars() == 0;
+        if !empty_untitled && self.ws.closed.limit > 0 {
+            let unsaved = d.loaded && d.is_dirty();
+            let content = unsaved.then(|| d.editor.rope.clone());
+            let mut meta = d.meta();
+            meta.has_recovery = d.has_recovery || unsaved;
+            let evicted = self.ws.closed.push(ClosedTab { meta, content });
+            self.drop_closed(evicted);
+        } else if d.has_recovery {
+            self.persist.send(PersistMsg::Remove { doc: d.id });
+        }
     }
 
     pub(super) fn drop_closed(&mut self, evicted: Vec<ClosedTab>) {
@@ -199,28 +210,10 @@ impl App {
             let dirty = d.is_dirty();
             self.ws.docs.get_mut(i).unwrap().disk_notified = st;
             match st {
-                DiskState::Modified => {
-                    let q = if dirty {
-                        format!("{} has been changed by another program.\n\nReload it and lose your unsaved changes?", path.display())
-                    } else {
-                        format!("{} has been changed by another program.\n\nReload it?", path.display())
-                    };
-                    if platform::message_box(self.hwnd, &q, "Lightpad", Buttons::YesNo, Icon::Question) == Answer::Yes {
-                        self.reload(i, None);
-                    }
-                }
+                DiskState::Modified => self.offer_reload(i, &path, dirty),
                 DiskState::Deleted => {
-                    let q = format!("{} has been deleted or moved.\n\nKeep it open in the editor?", path.display());
-                    if platform::message_box(self.hwnd, &q, "Lightpad", Buttons::YesNo, Icon::Question) == Answer::Yes {
-                        // Keep: the content now differs from disk, so it is kept as unsaved.
-                        let d = self.ws.docs.get_mut(i).unwrap();
-                        d.recovered = true;
-                        self.schedule_checkpoint();
-                    } else {
-                        let d = self.ws.docs.get_mut(i).unwrap();
-                        d.recovered = false;
-                        d.saved_state = d.editor.state_id();
-                        self.close_tab(i);
+                    if !self.offer_keep_deleted(i, &path) {
+                        // The tab was closed: the indexes after it moved.
                         return self.check_external_changes();
                     }
                 }
@@ -229,6 +222,34 @@ impl App {
         }
         self.update_title();
         self.invalidate();
+    }
+
+    /// Asks whether to reload a document whose file changed on disk.
+    fn offer_reload(&mut self, i: usize, path: &Path, dirty: bool) {
+        let question = if dirty {
+            format!("{} has been changed by another program.\n\nReload it and lose your unsaved changes?", path.display())
+        } else {
+            format!("{} has been changed by another program.\n\nReload it?", path.display())
+        };
+        if platform::message_box(self.hwnd, &question, "Lightpad", Buttons::YesNo, Icon::Question) == Answer::Yes {
+            self.reload(i, None);
+        }
+    }
+
+    /// Asks whether to keep a document whose file was deleted. Kept, its content now differs
+    /// from disk, so it is kept as unsaved; otherwise its tab is closed (and false returned).
+    fn offer_keep_deleted(&mut self, i: usize, path: &Path) -> bool {
+        let question = format!("{} has been deleted or moved.\n\nKeep it open in the editor?", path.display());
+        let keep = platform::message_box(self.hwnd, &question, "Lightpad", Buttons::YesNo, Icon::Question) == Answer::Yes;
+        let d = self.ws.docs.get_mut(i).unwrap();
+        d.recovered = keep;
+        if keep {
+            self.schedule_checkpoint();
+        } else {
+            d.saved_state = d.editor.state_id();
+            self.close_tab(i);
+        }
+        keep
     }
 
     pub fn reload(&mut self, idx: usize, forced: Option<Encoding>) {

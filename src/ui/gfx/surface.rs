@@ -27,6 +27,51 @@ pub struct D2dSurface {
     size: (u32, u32),
 }
 
+impl GdiSurface {
+    /// Creates the bitmap (with rendering parameters for the window's monitor), or resizes it.
+    fn begin(&mut self, dw: &mut Dw, hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<()> {
+        match &self.rt {
+            Some(rt) if self.w != w || self.h != h => unsafe { rt.Resize(w, h)? },
+            Some(_) => {}
+            None => {
+                let rt = unsafe { dw.gdi()?.CreateBitmapRenderTarget(None, w, h)? };
+                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let params = unsafe { dw.factory.CreateMonitorRenderingParams(mon).or_else(|_| dw.factory.CreateRenderingParams())? };
+                self.rt = Some(rt);
+                self.params = Some(params);
+            }
+        }
+        (self.w, self.h) = (w, h);
+        let rt = self.rt.as_ref().expect("the bitmap was just made");
+        unsafe { rt.SetPixelsPerDip(scale) }
+    }
+}
+
+impl D2dSurface {
+    /// Creates the window target (with its brush), or resizes it, and starts drawing.
+    fn begin(&mut self, hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<()> {
+        let size = D2D_SIZE_U { width: w, height: h };
+        match &self.rt {
+            Some(rt) if self.size != (w, h) => unsafe { rt.Resize(&size)? },
+            Some(_) => {}
+            None => {
+                let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0 * scale, dpiY: 96.0 * scale, ..Default::default() };
+                let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
+                let rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hp)? };
+                self.brush = Some(unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)? });
+                self.rt = Some(rt);
+            }
+        }
+        self.size = (w, h);
+        let rt = self.rt.as_ref().expect("the target was just made");
+        unsafe {
+            rt.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.BeginDraw();
+        }
+        Ok(())
+    }
+}
+
 pub enum SurfaceKind {
     Gdi(GdiSurface),
     D2d(D2dSurface),
@@ -58,46 +103,8 @@ impl Surface {
         let (w, h) = (w.max(1), h.max(1));
         self.scale = scale;
         match &mut self.kind {
-            SurfaceKind::Gdi(g) => {
-                if let Some(rt) = &g.rt {
-                    if g.w != w || g.h != h {
-                        unsafe { rt.Resize(w, h)? };
-                        g.w = w;
-                        g.h = h;
-                    }
-                } else {
-                    let gdi = dw.gdi()?;
-                    let rt = unsafe { gdi.CreateBitmapRenderTarget(None, w, h)? };
-                    let mon = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                    let params = unsafe { dw.factory.CreateMonitorRenderingParams(mon).or_else(|_| dw.factory.CreateRenderingParams())? };
-                    g.rt = Some(rt);
-                    g.params = Some(params);
-                    g.w = w;
-                    g.h = h;
-                }
-                unsafe { g.rt.as_ref().unwrap().SetPixelsPerDip(scale)? };
-            }
-            SurfaceKind::D2d(d) => {
-                if let Some(rt) = &d.rt {
-                    if d.size != (w, h) {
-                        unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h })? };
-                        d.size = (w, h);
-                    }
-                } else {
-                    let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0 * scale, dpiY: 96.0 * scale, ..Default::default() };
-                    let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: D2D_SIZE_U { width: w, height: h }, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
-                    let rt = unsafe { d.factory.CreateHwndRenderTarget(&props, &hp)? };
-                    let brush = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)? };
-                    d.rt = Some(rt);
-                    d.brush = Some(brush);
-                    d.size = (w, h);
-                }
-                let rt = d.rt.as_ref().unwrap();
-                unsafe {
-                    rt.SetDpi(96.0 * scale, 96.0 * scale);
-                    rt.BeginDraw();
-                }
-            }
+            SurfaceKind::Gdi(g) => g.begin(dw, hwnd, w, h, scale)?,
+            SurfaceKind::D2d(d) => d.begin(hwnd, w, h, scale)?,
         }
         self.drawing = true;
         Ok(())

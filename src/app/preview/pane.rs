@@ -1,6 +1,6 @@
 //! The preview pane in the app: showing it, updating and painting it, links, keys and scrolling.
 
-use super::{Builder, Fill, PAD, PItem, make_fonts};
+use super::{Builder, Fill, PAD, PItem, PreviewState, make_fonts};
 use crate::app::App;
 use crate::markdown;
 use crate::syntax::Lang;
@@ -29,17 +29,15 @@ impl App {
 
     /// Rebuilds the preview layout if the document, width or fonts changed.
     pub fn update_preview(&mut self, width: f32) {
-        let d = self.doc();
-        let (id, ver) = (d.id, d.editor.version);
-        let p = &self.preview;
-        if p.valid && p.doc == id && p.version == ver && (p.width - width).abs() < 0.5 && p.font_gen == self.look.font_gen {
+        let (id, version) = (self.doc().id, self.doc().editor.version);
+        if self.preview_is_current(id, version, width) {
             return;
         }
         if self.preview.fonts.is_none() || self.preview.font_gen != self.look.font_gen {
             self.preview.fonts = Some(make_fonts(&self.dw, &self.settings.font_family, self.look.zoom, self.content_scale()));
         }
         let nodes = markdown::parse(&self.doc().editor.text());
-        let fonts = self.preview.fonts.take().unwrap();
+        let fonts = self.preview.fonts.take().expect("preview fonts were just made");
         let mut b = Builder {
             dw: &self.dw,
             f: &fonts,
@@ -52,40 +50,42 @@ impl App {
             text_items: Vec::new(),
             link_names: Vec::new(),
         };
-        let inner = (width - 2.0 * PAD).max(40.0);
-        let mut y = PAD;
-        let mut anchors = Vec::new();
-        for n in &nodes {
-            anchors.push((n.line, y));
-            y = b.node(n, PAD, y, inner, 0);
-        }
-        let (items, links, text, text_items, link_names) = (b.items, b.links, b.text, b.text_items, b.link_names);
+        let (anchors, height) = lay_out_nodes(&mut b, &nodes, width);
+        store_layout(&mut self.preview, b, anchors, height);
         let p = &mut self.preview;
-        p.text = text;
-        p.text_items = text_items;
-        p.link_names = link_names;
         p.fonts = Some(fonts);
-        p.items = items;
-        p.links = links;
-        p.anchors = anchors;
-        p.height = y + PAD;
-        p.valid = true;
-        p.doc = id;
-        p.version = ver;
-        p.width = width;
-        p.font_gen = self.look.font_gen;
-        p.hover_link = None;
-        p.focus_link = p.focus_link.filter(|&i| i < p.links.len());
+        (p.valid, p.doc, p.version, p.width, p.font_gen) = (true, id, version, width, self.look.font_gen);
+    }
+
+    /// Whether the preview was laid out for this version of the document, width and fonts.
+    fn preview_is_current(&self, id: u64, version: u64, width: f32) -> bool {
+        let p = &self.preview;
+        p.valid && p.doc == id && p.version == version && (p.width - width).abs() < 0.5 && p.font_gen == self.look.font_gen
     }
 
     pub fn paint_preview(&mut self, area: RectF) {
         self.update_preview(area.w());
         let max = (self.preview.height - area.h()).max(0.0);
         self.preview.scroll = self.preview.scroll.clamp(0.0, max);
-        let s = &mut self.surface;
-        s.fill(area, self.look.pal.bg);
-        s.push_clip(area);
+        self.surface.fill(area, self.look.pal.bg);
+        self.surface.push_clip(area);
         let off_y = area.t - self.preview.scroll;
+        self.paint_preview_items(area, off_y);
+        if let Some(i) = self.preview.hover_link
+            && let Some((r, _)) = self.preview.links.get(i)
+        {
+            self.surface.fill(RectF::new(area.l + r.l, r.b + off_y - 1.0, area.l + r.r, r.b + off_y), self.look.pal.link);
+        }
+        if self.focus == crate::app::Focus::Preview && self.focused {
+            self.paint_preview_focus(area, off_y);
+        }
+        self.surface.pop_clip();
+    }
+
+    /// The fills and text items that are on screen (items are at `off_y` from the pane top).
+    fn paint_preview_items(&mut self, area: RectF, off_y: f32) {
+        let pal = &self.look.pal;
+        let s = &mut self.surface;
         for it in &self.preview.items {
             match it {
                 PItem::Fill { r, fill } => {
@@ -93,37 +93,32 @@ impl App {
                         continue;
                     }
                     let c = match fill {
-                        Fill::CodeBg => self.look.pal.code_bg,
-                        Fill::QuoteBar => self.look.pal.quote_bar,
-                        Fill::Border => self.look.pal.border,
-                        Fill::HeaderBg => self.look.pal.code_bg,
+                        Fill::CodeBg | Fill::HeaderBg => pal.code_bg,
+                        Fill::QuoteBar => pal.quote_bar,
+                        Fill::Border => pal.border,
                     };
                     s.fill(RectF::new(r.l + area.l, r.t + off_y, r.r + area.l, r.b + off_y), c);
                 }
                 PItem::Text { x, y, layout, default } => {
-                    let m = gfx::layout_metrics(layout);
-                    if y + m.height + off_y < area.t || y + off_y > area.b {
+                    let h = gfx::layout_metrics(layout).height;
+                    if y + h + off_y < area.t || y + off_y > area.b {
                         continue;
                     }
                     s.draw_layout(&self.dw, layout, area.l + x, y + off_y, *default, &self.look.slots);
                 }
             }
         }
-        if let Some(i) = self.preview.hover_link
-            && let Some((r, _)) = self.preview.links.get(i)
-        {
-            s.fill(RectF::new(area.l + r.l, r.b + off_y - 1.0, area.l + r.r, r.b + off_y), self.look.pal.link);
+    }
+
+    /// Keyboard focus: a border around the pane, and an outline around the focused link.
+    fn paint_preview_focus(&mut self, area: RectF, off_y: f32) {
+        let group = self.preview.focus_link.map(|i| self.preview_link_group(i)).unwrap_or_default();
+        let rects: Vec<RectF> = group.iter().filter_map(|&i| self.preview.links.get(i)).map(|(r, _)| *r).collect();
+        for r in rects {
+            let b = RectF::new(area.l + r.l - 2.0, r.t + off_y - 1.0, area.l + r.r + 2.0, r.b + off_y + 1.0);
+            crate::app::paint::outline(&mut self.surface, b, 2.0, self.look.pal.accent);
         }
-        // Keyboard focus: a border around the pane, and an outline around the focused link.
-        if self.focus == crate::app::Focus::Preview && self.focused {
-            let focus_link = self.preview.focus_link.map(|i| self.preview_link_group(i));
-            for r in focus_link.unwrap_or_default().iter().filter_map(|&i| self.preview.links.get(i)).map(|(r, _)| *r) {
-                let b = RectF::new(area.l + r.l - 2.0, r.t + off_y - 1.0, area.l + r.r + 2.0, r.b + off_y + 1.0);
-                crate::app::paint::outline(&mut self.surface, b, 2.0, self.look.pal.accent);
-            }
-            crate::app::paint::outline(&mut self.surface, area, 2.0, self.look.pal.accent);
-        }
-        self.surface.pop_clip();
+        crate::app::paint::outline(&mut self.surface, area, 2.0, self.look.pal.accent);
     }
 
     /// The rectangles (indexes in `links`) of the link that rectangle `i` belongs to: a link
@@ -262,4 +257,30 @@ impl App {
         let line = self.doc().view.scroll_line;
         self.preview.scroll = (self.preview.y_for_line(line) - PAD).max(0.0);
     }
+}
+
+/// Lays out the document's blocks down the pane. Returns the (source line, y) anchors of the
+/// top-level blocks and the height of the whole preview.
+fn lay_out_nodes(b: &mut Builder, nodes: &[markdown::Node], width: f32) -> (Vec<(usize, f32)>, f32) {
+    let inner = (width - 2.0 * PAD).max(40.0);
+    let mut y = PAD;
+    let mut anchors = Vec::new();
+    for n in nodes {
+        anchors.push((n.line, y));
+        y = b.node(n, PAD, y, inner, 0);
+    }
+    (anchors, y + PAD)
+}
+
+/// Keeps what the builder laid out; links are new, so hover and focus are checked again.
+fn store_layout(p: &mut PreviewState, b: Builder, anchors: Vec<(usize, f32)>, height: f32) {
+    p.text = b.text;
+    p.text_items = b.text_items;
+    p.link_names = b.link_names;
+    p.items = b.items;
+    p.links = b.links;
+    p.anchors = anchors;
+    p.height = height;
+    p.hover_link = None;
+    p.focus_link = p.focus_link.filter(|&i| i < p.links.len());
 }

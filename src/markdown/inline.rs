@@ -1,6 +1,7 @@
 //! Inline markup: emphasis, strike-through, code spans and links.
 
 use super::Run;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Default)]
 struct Style {
@@ -83,139 +84,172 @@ fn inline_into(s: &str, st: Style, link: Option<String>, out: &mut Vec<Run>, dep
         push(out, s, st, &link, false);
         return;
     }
-    let b = s.as_bytes();
+    let cx = Inline { s, st, link, depth };
     let mut i = 0;
     let mut text_start = 0;
-    macro_rules! flush {
-        () => {
-            if i > text_start {
-                push(out, &soft_breaks(&s[text_start..i]), st, &link, false);
+    while i < s.len() {
+        match cx.scan(out, text_start..i) {
+            Scan::Consumed(end) => {
+                i = end;
+                text_start = end;
             }
-        };
+            Scan::Skip(next) => i = next,
+            Scan::Text => i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1),
+        }
     }
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b'\\' if i + 1 < b.len() && (b[i + 1].is_ascii_punctuation() || b[i + 1] == b'\n') => {
-                flush!();
-                if b[i + 1] == b'\n' {
-                    push(out, "\n", st, &link, false);
-                } else {
-                    push(out, &s[i + 1..i + 2], st, &link, false);
-                }
-                i += 2;
-                text_start = i;
-                continue;
-            }
-            b'`' => {
-                let n = s[i..].bytes().take_while(|&c| c == b'`').count();
-                let ticks = &s[i..i + n];
-                if let Some(e) = s[i + n..].find(ticks) {
-                    flush!();
-                    let mut code = s[i + n..i + n + e].replace('\n', " ");
-                    if code.starts_with(' ') && code.ends_with(' ') && code.trim() != "" {
-                        code = code[1..code.len() - 1].to_string();
-                    }
-                    push(out, &code, st, &link, true);
-                    i += n + e + n;
-                    text_start = i;
-                    continue;
-                }
-                i += n;
-                continue;
-            }
-            b'*' | b'_' | b'~' => {
-                let n = s[i..].bytes().take_while(|&x| x == c).count();
-                let (d, len) = match (c, n) {
-                    (b'~', n) if n >= 2 => ("~~", 2),
-                    (b'~', _) => {
-                        i += 1;
-                        continue;
-                    }
-                    (_, n) if n >= 2 => (if c == b'*' { "**" } else { "__" }, 2),
-                    _ => (if c == b'*' { "*" } else { "_" }, 1),
-                };
-                let next = s[i + len..].chars().next();
-                let prev = s[..i].chars().next_back();
-                // Opening delimiter: followed by non-space; `_` not inside a word.
-                let can_open = next.is_some_and(|x| !x.is_whitespace()) && !(c == b'_' && prev.is_some_and(|p| p.is_alphanumeric()));
-                if can_open && let Some(e) = find_close(s, i + len, d) {
-                    let after = s[e + len..].chars().next();
-                    if !(c == b'_' && after.is_some_and(|a| a.is_alphanumeric())) && e > i + len {
-                        flush!();
-                        let mut st2 = st;
-                        match d {
-                            "~~" => st2.strike = true,
-                            "**" | "__" => st2.bold = true,
-                            _ => st2.italic = true,
-                        }
-                        inline_into(&s[i + len..e], st2, link.clone(), out, depth + 1);
-                        i = e + len;
-                        text_start = i;
-                        continue;
-                    }
-                }
-                i += n;
-                continue;
-            }
-            b'!' | b'[' => {
-                let img = c == b'!';
-                let o = if img { i + 1 } else { i };
-                if img && b.get(o) != Some(&b'[') {
-                    i += 1;
-                    continue;
-                }
-                if let Some((label_end, url, end)) = parse_link(s, o) {
-                    flush!();
-                    let label = &s[o + 1..label_end];
-                    if img {
-                        let alt = if label.is_empty() { "image" } else { label };
-                        push(out, &format!("[{alt}]"), st, &Some(url), false);
-                    } else {
-                        inline_into(label, st, Some(url), out, depth + 1);
-                    }
-                    i = end;
-                    text_start = i;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            b'<' => {
-                if let Some(e) = s[i + 1..].find('>') {
-                    let inner = &s[i + 1..i + 1 + e];
-                    if (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(' ') {
-                        flush!();
-                        push(out, inner, st, &Some(inner.to_string()), false);
-                        i += e + 2;
-                        text_start = i;
-                        continue;
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            b'h' if link.is_none() && (s[i..].starts_with("https://") || s[i..].starts_with("http://")) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) => {
-                let e = s[i..].find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').map(|e| i + e).unwrap_or(s.len());
-                let url = s[i..e].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
-                flush!();
-                push(out, url, st, &Some(url.to_string()), false);
-                i += url.len();
-                text_start = i;
-                continue;
+    cx.flush(out, text_start..i);
+}
+
+/// What a markup character at the scan position turned out to be.
+enum Scan {
+    /// Markup up to here was output (after the plain text before it).
+    Consumed(usize),
+    /// Not markup: plain text up to here.
+    Skip(usize),
+    /// A plain character.
+    Text,
+}
+
+/// Text being parsed with its style and link (the label of a link has one).
+struct Inline<'s> {
+    s: &'s str,
+    st: Style,
+    link: Option<String>,
+    depth: usize,
+}
+
+impl Inline<'_> {
+    /// Looks at the character after the plain text `pending` (which ends at the position).
+    fn scan(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let b = s.as_bytes();
+        match b[i] {
+            b'\\' if i + 1 < b.len() && (b[i + 1].is_ascii_punctuation() || b[i + 1] == b'\n') => self.escape(out, pending),
+            b'`' => self.code_span(out, pending),
+            b'*' | b'_' | b'~' => self.emphasis(out, pending),
+            b'!' | b'[' => self.link_or_image(out, pending),
+            b'<' => self.autolink(out, pending),
+            b'h' if self.link.is_none() && (s[i..].starts_with("https://") || s[i..].starts_with("http://")) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) => {
+                self.bare_url(out, pending)
             }
             b' ' if s[i..].starts_with("  \n") => {
-                flush!();
-                push(out, "\n", st, &link, false);
-                i += s[i..].find('\n').unwrap() + 1;
-                text_start = i;
-                continue;
+                self.flush(out, pending);
+                self.push(out, "\n");
+                Scan::Consumed(i + s[i..].find('\n').unwrap() + 1)
             }
-            _ => {}
+            _ => Scan::Text,
         }
-        i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
-    flush!();
+
+    /// Outputs plain text (line breaks in it are spaces).
+    fn flush(&self, out: &mut Vec<Run>, text: Range<usize>) {
+        if text.end > text.start {
+            self.push(out, &soft_breaks(&self.s[text]));
+        }
+    }
+
+    fn push(&self, out: &mut Vec<Run>, text: &str) {
+        push(out, text, self.st, &self.link, false);
+    }
+
+    /// A backslash before punctuation (the character itself) or a line break (a hard break).
+    fn escape(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let i = pending.end;
+        self.flush(out, pending);
+        let escaped = &self.s[i + 1..i + 2];
+        self.push(out, if escaped == "\n" { "\n" } else { escaped });
+        Scan::Consumed(i + 2)
+    }
+
+    /// A code span closed by as many backticks; one space is stripped from each end of
+    /// padded text.
+    fn code_span(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let n = s[i..].bytes().take_while(|&c| c == b'`').count();
+        let Some(e) = s[i + n..].find(&s[i..i + n]) else { return Scan::Skip(i + n) };
+        self.flush(out, pending);
+        let mut code = s[i + n..i + n + e].replace('\n', " ");
+        if code.starts_with(' ') && code.ends_with(' ') && code.trim() != "" {
+            code = code[1..code.len() - 1].to_string();
+        }
+        push(out, &code, self.st, &self.link, true);
+        Scan::Consumed(i + n + e + n)
+    }
+
+    /// `*`/`_` (italic), `**`/`__` (bold) and `~~` (strike-through), parsed recursively.
+    /// An opener is followed by non-space; `_` does not open or close inside a word.
+    fn emphasis(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let c = s.as_bytes()[i];
+        let n = s[i..].bytes().take_while(|&x| x == c).count();
+        let (d, len) = match (c, n) {
+            (b'~', n) if n >= 2 => ("~~", 2),
+            (b'~', _) => return Scan::Skip(i + 1),
+            (_, n) if n >= 2 => (if c == b'*' { "**" } else { "__" }, 2),
+            _ => (if c == b'*' { "*" } else { "_" }, 1),
+        };
+        let next = s[i + len..].chars().next();
+        let prev = s[..i].chars().next_back();
+        let can_open = next.is_some_and(|x| !x.is_whitespace()) && !(c == b'_' && prev.is_some_and(|p| p.is_alphanumeric()));
+        if can_open && let Some(e) = find_close(s, i + len, d) {
+            let after = s[e + len..].chars().next();
+            if !(c == b'_' && after.is_some_and(|a| a.is_alphanumeric())) && e > i + len {
+                self.flush(out, pending);
+                let mut st = self.st;
+                match d {
+                    "~~" => st.strike = true,
+                    "**" | "__" => st.bold = true,
+                    _ => st.italic = true,
+                }
+                inline_into(&s[i + len..e], st, self.link.clone(), out, self.depth + 1);
+                return Scan::Consumed(e + len);
+            }
+        }
+        Scan::Skip(i + n)
+    }
+
+    /// `[label](url)` (the label parsed with the link) or `![alt](url)` (shown as `[alt]`).
+    fn link_or_image(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let img = s.as_bytes()[i] == b'!';
+        let o = if img { i + 1 } else { i };
+        if img && s.as_bytes().get(o) != Some(&b'[') {
+            return Scan::Skip(i + 1);
+        }
+        let Some((label_end, url, end)) = parse_link(s, o) else { return Scan::Skip(i + 1) };
+        self.flush(out, pending);
+        let label = &s[o + 1..label_end];
+        if img {
+            let alt = if label.is_empty() { "image" } else { label };
+            push(out, &format!("[{alt}]"), self.st, &Some(url), false);
+        } else {
+            inline_into(label, self.st, Some(url), out, self.depth + 1);
+        }
+        Scan::Consumed(end)
+    }
+
+    /// `<http://...>`, `<https://...>` or `<mailto:...>`.
+    fn autolink(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let Some(e) = s[i + 1..].find('>') else { return Scan::Skip(i + 1) };
+        let inner = &s[i + 1..i + 1 + e];
+        if !((inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(' ')) {
+            return Scan::Skip(i + 1);
+        }
+        self.flush(out, pending);
+        push(out, inner, self.st, &Some(inner.to_string()), false);
+        Scan::Consumed(i + e + 2)
+    }
+
+    /// A bare `http(s)://` URL, without trailing punctuation.
+    fn bare_url(&self, out: &mut Vec<Run>, pending: Range<usize>) -> Scan {
+        let (s, i) = (self.s, pending.end);
+        let e = s[i..].find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').map(|e| i + e).unwrap_or(s.len());
+        let url = s[i..e].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+        self.flush(out, pending);
+        push(out, url, self.st, &Some(url.to_string()), false);
+        Scan::Consumed(i + url.len())
+    }
 }
 
 fn soft_breaks(s: &str) -> String {
